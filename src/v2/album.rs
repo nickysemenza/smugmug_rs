@@ -106,10 +106,32 @@ impl Album {
         obj_from_url!(client, url, AlbumResponse, album)
     }
 
+    /// Returns information for the album at the provided relative API URI (e.g. `/api/v2/album/<key>`)
+    pub async fn from_uri(client: Client, uri: &str) -> Result<Self, SmugMugError> {
+        let req_url = client.api_url(uri)?;
+        Self::from_url(client, req_url.as_str()).await
+    }
+
     /// Returns information for the specified album id using the provided client
     pub async fn from_id(client: Client, id: &str) -> Result<Self, SmugMugError> {
         let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         Self::from_url(client, req_url.as_str()).await
+    }
+
+    /// Streams every image in the album at `album_uri` (e.g. `/api/v2/album/<key>`) across all pages.
+    pub fn images_from_uri(
+        client: Client,
+        album_uri: &str,
+    ) -> Result<impl Stream<Item = Result<Image, SmugMugError>>, SmugMugError> {
+        let images_uri = format!("{album_uri}!images");
+        let params: Vec<(&str, &str)> = Vec::new();
+        Ok(stream_children_from_url!(
+            client,
+            Some(images_uri),
+            &params,
+            AlbumImagesResponse,
+            images
+        ))
     }
 
     /// Returns information for the list of albums

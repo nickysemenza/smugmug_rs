@@ -157,3 +157,40 @@ fn is_connect_error(err: &reqwest::Error) -> bool {
 fn is_connect_error(_err: &reqwest::Error) -> bool {
     false
 }
+
+pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 200;
+
+/// Collapses a server-supplied message onto a single line bounded to [`MAX_ERROR_MESSAGE_CHARS`].
+pub(crate) fn sanitize_error_message(msg: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    for ch in msg.chars() {
+        let ch = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if ch == ' ' {
+            if !prev_space {
+                if count >= MAX_ERROR_MESSAGE_CHARS {
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+        } else {
+            if count >= MAX_ERROR_MESSAGE_CHARS {
+                break;
+            }
+            out.push(ch);
+            count += 1;
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}

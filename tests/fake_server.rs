@@ -524,3 +524,271 @@ async fn archive_download_verifies_size_and_md5_and_strips_oauth_on_external_red
     h_api.abort();
     h_cdn.abort();
 }
+
+#[tokio::test]
+async fn writes_refuse_off_origin_urls_before_signing() {
+    let (other_origin, other_captured, h_other) =
+        spawn_fake_server(|_| FakeReply::json(json!({"Code": 200, "Message": "Ok"}))).await;
+
+    let other_child_url = format!("{other_origin}/steal-post");
+    let other_patch_url = format!("{other_origin}/steal-patch");
+    let other_child_bg = other_child_url.clone();
+    let other_patch_bg = other_patch_url.clone();
+
+    let (api_origin, _, h_api) = spawn_fake_server(move |req| {
+        if req.target.starts_with("/api/v2/node/root") {
+            FakeReply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": {
+                        "Uri": other_patch_bg.clone(),
+                        "Name": "Root",
+                        "UrlName": "root",
+                        "WebUri": "https://nick.smugmug.com",
+                        "Privacy": "Public",
+                        "HasChildren": true,
+                        "IsRoot": true,
+                        "NodeID": "root",
+                        "Type": "Folder",
+                        "DateAdded": "2026-01-01T00:00:00Z",
+                        "DateModified": "2026-01-01T00:00:00Z",
+                        "Uris": { "ChildNodes": other_child_bg.clone() }
+                    }
+                }
+            }))
+        } else {
+            FakeReply::status_with_headers("404 Not Found", vec![], Vec::new())
+        }
+    })
+    .await;
+
+    let client = test_client(&api_origin);
+
+    // Direct POST and PATCH to an off-origin URL must be refused without sending any request.
+    let err = client
+        .post::<serde_json::Value>(&other_child_url, b"{}".to_vec(), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.outcome(), RequestOutcome::Declined);
+    assert!(matches!(err, SmugMugError::InvalidInput(_)));
+
+    let err = client
+        .patch::<serde_json::Value>(&other_patch_url, b"{}".to_vec(), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.outcome(), RequestOutcome::Declined);
+    assert!(matches!(err, SmugMugError::InvalidInput(_)));
+
+    // A server-supplied off-origin ChildNodes URI on Node::create_album must also be refused.
+    let root = smugmug::v2::Node::from_id(client.clone(), "root")
+        .await
+        .unwrap();
+    let err = root
+        .create_album(smugmug::v2::CreateAlbumProps {
+            name: "Trips".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.outcome(), RequestOutcome::Declined);
+    assert!(matches!(err, SmugMugError::InvalidInput(_)));
+
+    // Zero requests (and therefore zero signed OAuth headers) ever reached the other origin.
+    assert!(other_captured.lock().unwrap().is_empty());
+
+    h_api.abort();
+    h_other.abort();
+}
+
+#[tokio::test]
+async fn oauth_requests_do_not_follow_redirects_and_redact_error_bodies() {
+    let (other_origin, other_captured, h_other) = spawn_fake_server(|_| {
+        FakeReply::status_with_headers(
+            "200 OK",
+            vec![],
+            b"oauth_token=stolen&oauth_token_secret=secret".to_vec(),
+        )
+    })
+    .await;
+
+    let redirect_target = format!("{other_origin}/redirected");
+    let (oauth_origin, _, h_oauth) = spawn_fake_server(move |req| {
+        if req.target == "/redirect" {
+            FakeReply::status_with_headers(
+                "302 Found",
+                vec![("Location".into(), redirect_target.clone())],
+                b"oauth_token_secret=SHOULD_NOT_LEAK".to_vec(),
+            )
+        } else if req.target == "/bad-auth" {
+            FakeReply::status_with_headers(
+                "401 Unauthorized",
+                vec![],
+                b"oauth_token=tok&oauth_token_secret=SUPER_SECRET_BODY".to_vec(),
+            )
+        } else {
+            FakeReply::status_with_headers(
+                "200 OK",
+                vec![],
+                b"oauth_token=PARTIAL_SECRET_LEAK".to_vec(),
+            )
+        }
+    })
+    .await;
+
+    // Redirect must NOT be followed and must NOT include body text.
+    let err = smugmug::v2::oauth1_request_token_with_url(
+        &format!("{oauth_origin}/redirect"),
+        "ckey",
+        "csec",
+        "oob",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(other_captured.lock().unwrap().is_empty());
+    assert!(!err.to_string().contains("SHOULD_NOT_LEAK"));
+
+    // 401 error must NOT include raw response body.
+    let err = smugmug::v2::oauth1_request_token_with_url(
+        &format!("{oauth_origin}/bad-auth"),
+        "ckey",
+        "csec",
+        "oob",
+        None,
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("401"), "expected status in error: {msg}");
+    assert!(!msg.contains("SUPER_SECRET_BODY"), "leaked body: {msg}");
+
+    // Partial/malformed 200 body must NOT leak partial token into error.
+    let err = smugmug::v2::oauth1_request_token_with_url(
+        &format!("{oauth_origin}/partial"),
+        "ckey",
+        "csec",
+        "oob",
+        None,
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("PARTIAL_SECRET_LEAK"), "leaked body: {msg}");
+
+    h_oauth.abort();
+    h_other.abort();
+}
+
+#[tokio::test]
+async fn upload_and_api_errors_bound_message_to_single_line_200_chars_without_raw_body() {
+    let long_msg = format!("first line\nsecond line\r\n{}", "x".repeat(300));
+    let long_msg_bg = long_msg.clone();
+
+    let (origin, _, handle) = spawn_fake_server(move |req| {
+        if req.target == "/raw-401" {
+            FakeReply::status_with_headers(
+                "401 Unauthorized",
+                vec![],
+                b"RAW_HTML_OR_SECRET_BODY_401".to_vec(),
+            )
+        } else if req.target == "/raw-500" {
+            FakeReply::status_with_headers(
+                "500 Internal Server Error",
+                vec![],
+                b"RAW_STACK_TRACE_BODY_500".to_vec(),
+            )
+        } else if req.target.starts_with("/api/v2/fail") {
+            FakeReply::json(json!({
+                "Code": 400,
+                "Message": long_msg_bg.clone()
+            }))
+        } else {
+            FakeReply::json(json!({
+                "stat": "fail",
+                "code": 64,
+                "message": long_msg_bg.clone()
+            }))
+        }
+    })
+    .await;
+
+    let client = test_client(&origin);
+
+    // Upload stat: "fail" keeps SmugMug's message, collapsed to one line <= 200 chars.
+    let err = client
+        .upload_bytes(
+            &UploadRequest::to_album("/api/v2/album/A", "a.jpg"),
+            bytes::Bytes::from_static(b"abc"),
+        )
+        .await
+        .unwrap_err();
+    match err {
+        SmugMugError::UploadDeclined { message, .. } => {
+            assert!(!message.contains('\n') && !message.contains('\r'));
+            assert!(
+                message.chars().count() <= 200,
+                "len={}",
+                message.chars().count()
+            );
+            assert!(message.starts_with("first line second line "));
+        }
+        other => panic!("expected UploadDeclined, got {other:?}"),
+    }
+
+    // API JSON error bounds `Message` to one line <= 200 chars.
+    let err = client
+        .get::<serde_json::Value>(&format!("{origin}/api/v2/fail"), None)
+        .await
+        .err()
+        .unwrap();
+    match err {
+        SmugMugError::ApiResponse(400, message) => {
+            assert!(!message.contains('\n') && !message.contains('\r'));
+            assert!(
+                message.chars().count() <= 200,
+                "len={}",
+                message.chars().count()
+            );
+            assert!(message.starts_with("first line second line "));
+        }
+        other => panic!("expected ApiResponse(400, _), got {other:?}"),
+    }
+
+    // Upload non-JSON 401 and 500 must never leak the raw body.
+    let (origin_401, _, h401) = spawn_fake_server(|_| {
+        FakeReply::status_with_headers("401 Unauthorized", vec![], b"RAW_SECRET_BODY_401".to_vec())
+    })
+    .await;
+    let err = test_client(&origin_401)
+        .upload_bytes(
+            &UploadRequest::to_album("/api/v2/album/A", "a.jpg"),
+            bytes::Bytes::from_static(b"abc"),
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("RAW_SECRET_BODY_401"));
+    h401.abort();
+
+    let (origin_500, _, h500) = spawn_fake_server(|_| {
+        FakeReply::status_with_headers(
+            "500 Internal Server Error",
+            vec![],
+            b"RAW_STACK_TRACE_BODY_500".to_vec(),
+        )
+    })
+    .await;
+    let err = test_client(&origin_500)
+        .upload_bytes(
+            &UploadRequest::to_album("/api/v2/album/A", "a.jpg"),
+            bytes::Bytes::from_static(b"abc"),
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("RAW_STACK_TRACE_BODY_500"));
+    h500.abort();
+
+    handle.abort();
+}

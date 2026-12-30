@@ -9,7 +9,7 @@
 //! Uploading new images and replacing existing images through `upload.smugmug.com`.
 
 use crate::v2::Client;
-use crate::v2::errors::SmugMugError;
+use crate::v2::errors::{SmugMugError, sanitize_error_message};
 use base64::prelude::*;
 use bytes::Bytes;
 use md_5::{Digest, Md5};
@@ -260,6 +260,16 @@ pub(crate) fn build_upload_headers(
     Ok(headers)
 }
 
+fn extract_upload_message(body: &[u8]) -> Option<(Option<u32>, String)> {
+    let env = serde_json::from_slice::<UploadResponseEnvelope>(body).ok()?;
+    let msg = env
+        .message
+        .as_deref()
+        .map(sanitize_error_message)
+        .filter(|s| !s.is_empty())?;
+    Some((env.code, msg))
+}
+
 pub(crate) fn parse_upload_response(
     status: reqwest::StatusCode,
     headers: &HeaderMap,
@@ -281,31 +291,26 @@ pub(crate) fn parse_upload_response(
         return Err(SmugMugError::ServiceUnavailable { retry_after });
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        let text = String::from_utf8_lossy(body);
-        return Err(SmugMugError::Auth(format!(
-            "HTTP {}: {}",
-            status.as_u16(),
-            text
-        )));
+        let msg = extract_upload_message(body)
+            .map(|(_, m)| format!("HTTP {}: {m}", status.as_u16()))
+            .unwrap_or_else(|| format!("HTTP {}: unauthorized", status.as_u16()));
+        return Err(SmugMugError::Auth(msg));
     }
     if status.is_client_error() {
-        let env = serde_json::from_slice::<UploadResponseEnvelope>(body).ok();
-        let message = env
-            .as_ref()
-            .and_then(|e| e.message.clone())
-            .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
-        let code = env
-            .and_then(|e| e.code)
-            .or(Some(u32::from(status.as_u16())));
+        let (code, message) = match extract_upload_message(body) {
+            Some((code, msg)) => (code.or(Some(u32::from(status.as_u16()))), msg),
+            None => (
+                Some(u32::from(status.as_u16())),
+                format!("HTTP {}: upload declined", status.as_u16()),
+            ),
+        };
         return Err(SmugMugError::UploadDeclined { code, message });
     }
     if !status.is_success() {
-        let text = String::from_utf8_lossy(body);
-        return Err(SmugMugError::Uncertain(format!(
-            "HTTP {}: {}",
-            status.as_u16(),
-            text
-        )));
+        let msg = extract_upload_message(body)
+            .map(|(_, m)| format!("HTTP {}: {m}", status.as_u16()))
+            .unwrap_or_else(|| format!("HTTP {}: upload server error", status.as_u16()));
+        return Err(SmugMugError::Uncertain(msg));
     }
 
     let env: UploadResponseEnvelope = serde_json::from_slice(body)
@@ -333,12 +338,18 @@ pub(crate) fn parse_upload_response(
                 ))
             }
         }
-        Some("fail") => Err(SmugMugError::UploadDeclined {
-            code: env.code,
-            message: env
+        Some("fail") => {
+            let message = env
                 .message
-                .unwrap_or_else(|| "SmugMug upload failed".to_string()),
-        }),
+                .as_deref()
+                .map(sanitize_error_message)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "SmugMug upload failed".to_string());
+            Err(SmugMugError::UploadDeclined {
+                code: env.code,
+                message,
+            })
+        }
         other => Err(SmugMugError::Uncertain(format!(
             "unexpected upload stat: {other:?}"
         ))),

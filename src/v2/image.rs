@@ -70,6 +70,9 @@ pub struct Image {
     #[serde(rename = "ImageKey")]
     pub image_key: String,
 
+    #[serde(default, rename = "WebUri", skip_serializing_if = "Option::is_none")]
+    pub web_uri: Option<String>,
+
     #[serde(rename = "KeywordArray")]
     pub keywords: Vec<String>,
 
@@ -287,7 +290,8 @@ impl Image {
         self.client()?.upload_file(&req, path).await
     }
 
-    fn canonical_image_uri(&self) -> String {
+    /// Canonical image URI (`/api/v2/image/<ImageKey>`), without any `-<serial>` suffix.
+    pub fn canonical_image_uri(&self) -> String {
         format!("{}{}", Self::BASE_URI, self.image_key)
     }
 

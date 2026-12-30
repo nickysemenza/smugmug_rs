@@ -20,10 +20,16 @@ workflow publishes it as the GitHub release notes for the version's tag.
   streamed archive downloads that check `ArchivedSize` and `ArchivedMD5`.
 - Added `ClientOrigins`, `ClientBuilder`, `Client::builder` and `Client::with_origins` to
   configure injectable API/upload origins and a custom `User-Agent`.
-- Added `User::albums` and `User::albums_with_client` for paged album listing.
+- Added `User::albums`, `User::albums_with_client`, `Album::from_uri`, `Album::images_from_uri`,
+  `Node::album_uri`, `Node::create_album_node`, `Node::create_album_node_with_client`,
+  `Image::web_uri` and `Image::canonical_image_uri`.
 - Added `oauth1_authorization_header_with_params`, `oauth1_request_token_with_url`,
   `oauth1_authorize_url_with_base` and `oauth1_access_token_with_url`; OAuth1 token
-  requests now send `oauth_callback` and `oauth_verifier` in the `Authorization` header.
+  requests now send `oauth_callback` and `oauth_verifier` in the `Authorization` header,
+  disable redirects, enforce a timeout, and omit raw response bodies from errors.
+- Authenticated write requests (`POST`, `PATCH`, upload) now verify the target origin matches
+  the configured API or upload origin before signing, and server error messages on API and
+  upload responses are collapsed to a single line of at most 200 characters.
 - Manual redirect handling on native targets re-signs OAuth1 headers for SmugMug hosts and
   omits `Authorization` when following a redirect to a non-SmugMug host.
 

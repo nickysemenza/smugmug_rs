@@ -25,7 +25,12 @@ use rand::RngExt;
 use rand::distr::Alphanumeric;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Duration;
 use urlencoding::encode as url_encode;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// SmugMug endpoint for step 1 of the login
 pub const OAUTH1_REQUEST_TOKEN_URL: &str =
@@ -308,6 +313,31 @@ async fn request_oauth1_token(
     token: Option<(&str, &str)>,
     user_agent: Option<&str>,
 ) -> Result<OAuth1Token, SmugMugError> {
+    request_oauth1_token_with_timeout(
+        method,
+        url,
+        extra_oauth_params,
+        consumer_key,
+        consumer_secret,
+        token,
+        user_agent,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_oauth1_token_with_timeout(
+    method: reqwest::Method,
+    url: &str,
+    extra_oauth_params: &[(&str, &str)],
+    consumer_key: &str,
+    consumer_secret: &str,
+    token: Option<(&str, &str)>,
+    user_agent: Option<&str>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] timeout: Duration,
+) -> Result<OAuth1Token, SmugMugError> {
     let req_url = url::Url::parse(url)?;
     let auth_header = oauth1_authorization_header_with_params(
         method.as_str(),
@@ -318,6 +348,12 @@ async fn request_oauth1_token(
         extra_oauth_params,
     );
     let mut client_builder = reqwest::Client::builder();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        client_builder = client_builder
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout);
+    }
     if let Some(ua) = user_agent {
         client_builder = client_builder.user_agent(ua);
     }
@@ -345,16 +381,37 @@ async fn request_oauth1_token(
             .and_then(|v| v.parse().ok());
         return Err(SmugMugError::ServiceUnavailable { retry_after });
     }
-    if status.is_client_error() {
-        let body = resp.text().await.unwrap_or_default();
+    if status.is_redirection() {
         return Err(SmugMugError::Auth(format!(
-            "HTTP {}: {}",
-            status.as_u16(),
-            body
+            "HTTP {}: unexpected OAuth redirect",
+            status.as_u16()
         )));
     }
-    let resp = resp.error_for_status()?.text().await?;
-    parse_token_response(&resp)
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(SmugMugError::Auth(format!(
+            "HTTP {}: unauthorized",
+            status.as_u16()
+        )));
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        return Err(SmugMugError::Auth(
+            "HTTP 400: bad OAuth request".to_string(),
+        ));
+    }
+    if status.is_client_error() {
+        return Err(SmugMugError::Auth(format!(
+            "HTTP {}: OAuth request rejected",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        return Err(SmugMugError::Uncertain(format!(
+            "HTTP {}: OAuth server error",
+            status.as_u16()
+        )));
+    }
+    let body = resp.text().await?;
+    parse_token_response(&body)
 }
 
 // Pulls the token and secret out of a form encoded token response
@@ -377,10 +434,9 @@ fn parse_token_response(resp: &str) -> Result<OAuth1Token, SmugMugError> {
     }
     match (token, secret) {
         (Some(token), Some(secret)) => Ok(OAuth1Token { token, secret }),
-        _ => Err(SmugMugError::Auth(format!(
-            "OAuth token missing from response: {}",
-            resp
-        ))),
+        _ => Err(SmugMugError::Auth(
+            "OAuth token missing from response".to_string(),
+        )),
     }
 }
 
@@ -582,5 +638,31 @@ mod tests {
             url.as_str(),
             "https://secure.smugmug.com/services/oauth/1.0a/authorize/?oauth_token=abc&access=Full&permissions=Modify"
         );
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[tokio::test]
+    async fn oauth_token_request_times_out_when_server_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            futures::future::pending::<()>().await;
+        });
+
+        let err = request_oauth1_token_with_timeout(
+            reqwest::Method::GET,
+            &format!("http://{addr}/token"),
+            &[("oauth_callback", "oob")],
+            CONSUMER_KEY,
+            CONSUMER_SECRET,
+            None,
+            None,
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SmugMugError::Request(ref e) if e.is_timeout()));
+        server.abort();
     }
 }

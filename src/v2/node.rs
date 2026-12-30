@@ -140,6 +140,11 @@ impl Node {
         Album::from_url(client, req_url.as_str()).await
     }
 
+    /// Returns the album API URI (e.g. `/api/v2/album/<key>`) if this node is an album.
+    pub fn album_uri(&self) -> Option<&str> {
+        self.uris.album.as_deref()
+    }
+
     /// Retrieves the album id if this node is an [`Album`] type
     pub fn album_id(&self) -> Result<String, SmugMugError> {
         let album_uri = self.uris.album.as_ref().ok_or(SmugMugError::NotAnAlbum())?;
@@ -152,12 +157,13 @@ impl Node {
         Ok(album_id_segment.to_string())
     }
 
-    /// Creates album off this node using the given client
-    pub async fn create_album_with_client(
+    /// Creates an album child node off this node using the given client, returning the created
+    /// [`Node`] directly without a follow-up [`Album`] read-back.
+    pub async fn create_album_node_with_client(
         &self,
         client: Client,
         album_props: CreateAlbumProps,
-    ) -> Result<Album, SmugMugError> {
+    ) -> Result<Node, SmugMugError> {
         // Only folders have child nodes that albums can be created in
         let children_uri = self
             .uris
@@ -176,15 +182,40 @@ impl Node {
             .insert("Type".to_string(), json!("Album"));
         let data = serde_json::to_vec(&album_props)?;
 
-        let node = client
+        client
             .post::<NodeResponse>(req_url.as_str(), data, Some(&params))
             .await?
             .payload
             .ok_or(SmugMugError::ResponseMissing())
             .map(|mut v| {
-                v.node.client = Some(client.clone());
+                v.node.client = Some(client);
                 v.node
-            })?;
+            })
+    }
+
+    /// Creates an album child node off this node without a follow-up [`Album`] read-back.
+    pub async fn create_album_node(
+        &self,
+        album_props: CreateAlbumProps,
+    ) -> Result<Node, SmugMugError> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(SmugMugError::ClientNotFound())?
+            .clone();
+        self.create_album_node_with_client(client, album_props)
+            .await
+    }
+
+    /// Creates album off this node using the given client
+    pub async fn create_album_with_client(
+        &self,
+        client: Client,
+        album_props: CreateAlbumProps,
+    ) -> Result<Album, SmugMugError> {
+        let node = self
+            .create_album_node_with_client(client, album_props)
+            .await?;
         node.album().await
     }
 

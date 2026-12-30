@@ -5,7 +5,7 @@
  *  - MIT license <http://opensource.org/licenses/MIT>
  *  at your option.
  */
-use crate::v2::errors::SmugMugError;
+use crate::v2::errors::{SmugMugError, sanitize_error_message};
 use crate::v2::oauth::oauth1_authorization_header;
 use crate::v2::upload::{UploadedImage, parse_upload_response};
 use bytes::Bytes;
@@ -315,6 +315,20 @@ impl ClientRef {
         origin == self.api_origin_url.origin() || origin == self.upload_origin_url.origin()
     }
 
+    fn ensure_write_origin(
+        &self,
+        url: &url::Url,
+        expected: &url::Url,
+        kind: &str,
+    ) -> Result<(), SmugMugError> {
+        if url.origin() != expected.origin() {
+            return Err(SmugMugError::InvalidInput(format!(
+                "{kind} URL origin does not match configured origin"
+            )));
+        }
+        Ok(())
+    }
+
     // Sends a GET request, following redirects manually on native targets so OAuth headers are
     // re-signed for SmugMug hosts and omitted on redirects to external hosts.
     async fn send_get(
@@ -425,6 +439,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<T>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
+        self.ensure_write_origin(&req_url, &self.api_origin_url, "PATCH")?;
         let auth_header = self.creds.create_oauth1_header("PATCH", &req_url)?;
         let resp = self
             .https_client
@@ -447,6 +462,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<T>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
+        self.ensure_write_origin(&req_url, &self.api_origin_url, "POST")?;
         let auth_header = self.creds.create_oauth1_header("POST", &req_url)?;
         let resp = self
             .https_client
@@ -471,6 +487,7 @@ impl ClientRef {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))] _started: Option<()>,
     ) -> Result<UploadedImage, SmugMugError> {
         let upload_url = self.upload_origin_url.join("/")?;
+        self.ensure_write_origin(&upload_url, &self.upload_origin_url, "upload")?;
         let auth_header = self.creds.create_oauth1_header("POST", &upload_url)?;
         let resp = self
             .https_client
@@ -577,7 +594,10 @@ impl ClientRef {
         match serde_json::from_slice::<ResponseBody<T>>(payload_bytes.as_ref()) {
             Ok(body) => {
                 if !body.is_success() {
-                    return Err(SmugMugError::ApiResponse(body.code, body.message));
+                    return Err(SmugMugError::ApiResponse(
+                        body.code,
+                        sanitize_error_message(&body.message),
+                    ));
                 }
                 Ok(Response {
                     payload: body.response,
