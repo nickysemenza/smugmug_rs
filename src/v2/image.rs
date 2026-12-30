@@ -10,12 +10,29 @@ use crate::v2::macros::{
     obj_from_url, obj_update_from_uri, obj_update_from_url, objs_from_id_slice,
 };
 use crate::v2::parsers::{from_lenient_datetime, from_lenient_u64};
-use crate::v2::{API_ORIGIN, Client, ImageMetadata, LargestVideo};
+use crate::v2::{
+    API_ORIGIN, Client, ImageMetadata, LargestVideo, UploadMetadata, UploadRequest, UploadedImage,
+};
 use bytes::Bytes;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use futures::StreamExt;
 use jiff::Timestamp;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use md_5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use tokio::io::AsyncWriteExt;
+
+/// Verified size and checksum of a streamed archive download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedArchive {
+    /// Total bytes written.
+    pub bytes: u64,
+    /// Lowercase hexadecimal MD5 digest of the downloaded bytes.
+    pub md5: String,
+}
 
 /// Holds information returned from the AlbumImage/Image API.
 ///
@@ -137,11 +154,15 @@ impl Image {
         obj_from_url!(client, url, ImageResponse, image)
     }
 
+    /// Returns information for the image at the provided relative API URI (e.g. `/api/v2/image/<key>`)
+    pub async fn from_uri(client: Client, uri: &str) -> Result<Self, SmugMugError> {
+        let req_url = client.api_url(uri)?;
+        Self::from_url(client, req_url.as_str()).await
+    }
+
     /// Returns information for the specified image id
     pub async fn from_id(client: Client, id: &str) -> Result<Self, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         Self::from_url(client, req_url.as_str()).await
     }
 
@@ -168,10 +189,106 @@ impl Image {
         data: Vec<u8>,
         id: &str,
     ) -> Result<Image, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         obj_update_from_url!(client, req_url.as_str(), data, ImageResponse, image)
+    }
+
+    /// Streams the image's archive into `writer`, checking [`Self::archived_size`] and
+    /// [`Self::archived_md5`] when present on this image.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub async fn download_archive_to_writer_with_client<W>(
+        &self,
+        client: Client,
+        writer: &mut W,
+    ) -> Result<DownloadedArchive, SmugMugError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let archived_uri = self.archived_uri.as_ref().ok_or_else(|| {
+            SmugMugError::ImageArchiveNotFound(self.file_name.clone(), self.image_key.clone())
+        })?;
+        let mut stream = client.get_binary_stream(archived_uri, None).await?;
+        let mut hasher = Md5::new();
+        let mut bytes: u64 = 0;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            hasher.update(&chunk);
+            writer.write_all(&chunk).await?;
+            bytes += chunk.len() as u64;
+        }
+        writer.flush().await?;
+
+        if let Some(expected) = self.archived_size
+            && bytes != expected
+        {
+            return Err(SmugMugError::SizeMismatch {
+                expected,
+                actual: bytes,
+            });
+        }
+
+        let digest: [u8; 16] = hasher.finalize().into();
+        let actual_md5 = format_hex_lower(&digest);
+        if let Some(expected) = self.archived_md5.as_deref()
+            && !actual_md5.eq_ignore_ascii_case(expected)
+        {
+            return Err(SmugMugError::ChecksumMismatch {
+                expected: expected.to_string(),
+                actual: actual_md5,
+            });
+        }
+
+        Ok(DownloadedArchive {
+            bytes,
+            md5: actual_md5,
+        })
+    }
+
+    /// Streams the image's archive into `writer` using the internal client, checking
+    /// [`Self::archived_size`] and [`Self::archived_md5`] when present.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub async fn download_archive_to_writer<W>(
+        &self,
+        writer: &mut W,
+    ) -> Result<DownloadedArchive, SmugMugError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        self.download_archive_to_writer_with_client(self.client()?, writer)
+            .await
+    }
+
+    /// Replaces this image in place with in-memory bytes using the internal client.
+    pub async fn replace_bytes(
+        &self,
+        file_name: &str,
+        data: Bytes,
+        metadata: UploadMetadata,
+    ) -> Result<UploadedImage, SmugMugError> {
+        let req = UploadRequest::replace_image(self.canonical_image_uri(), file_name)
+            .with_metadata(metadata);
+        self.client()?.upload_bytes(&req, data).await
+    }
+
+    /// Replaces this image in place by streaming a local file without buffering it in memory.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub async fn replace_file(
+        &self,
+        path: &std::path::Path,
+        metadata: UploadMetadata,
+    ) -> Result<UploadedImage, SmugMugError> {
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| SmugMugError::InvalidInput("file path has no UTF-8 file name".into()))?;
+        let req = UploadRequest::replace_image(self.canonical_image_uri(), file_name)
+            .with_metadata(metadata);
+        self.client()?.upload_file(&req, path).await
+    }
+
+    fn canonical_image_uri(&self) -> String {
+        format!("{}{}", Self::BASE_URI, self.image_key)
     }
 
     /// Retrieves the image data found at the archive uri using the provided client.
@@ -213,10 +330,21 @@ impl Image {
     }
 
     // Url for one of the image's `!` endpoints
+    fn endpoint_url_with_client(
+        &self,
+        client: Option<&Client>,
+        endpoint: &str,
+    ) -> Result<url::Url, SmugMugError> {
+        let base = match client {
+            Some(c) => c.api_url(Self::BASE_URI)?,
+            None => url::Url::parse(API_ORIGIN)?.join(Self::BASE_URI)?,
+        };
+        Ok(base.join(&format!("{}!{}", self.key_with_serial(), endpoint))?)
+    }
+
+    #[cfg(test)]
     fn endpoint_url(&self, endpoint: &str) -> Result<url::Url, SmugMugError> {
-        Ok(url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(&format!("{}!{}", self.key_with_serial(), endpoint))?)
+        self.endpoint_url_with_client(self.client.as_ref(), endpoint)
     }
 
     // The internal client
@@ -231,7 +359,7 @@ impl Image {
         &self,
         client: Client,
     ) -> Result<ImageMetadata, SmugMugError> {
-        let req_url = self.endpoint_url("metadata")?;
+        let req_url = self.endpoint_url_with_client(Some(&client), "metadata")?;
         client
             .get::<ImageMetadataResponse>(req_url.as_str(), None)
             .await?
@@ -254,7 +382,7 @@ impl Image {
         &self,
         client: Client,
     ) -> Result<Option<LargestVideo>, SmugMugError> {
-        let req_url = self.endpoint_url("largestvideo")?;
+        let req_url = self.endpoint_url_with_client(Some(&client), "largestvideo")?;
         match client
             .get::<LargestVideoResponse>(req_url.as_str(), None)
             .await
@@ -344,6 +472,16 @@ struct ImageMetadataResponse {
 struct LargestVideoResponse {
     #[serde(rename = "LargestVideo")]
     largest_video: Option<LargestVideo>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn format_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 #[cfg(test)]

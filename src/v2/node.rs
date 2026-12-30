@@ -96,9 +96,7 @@ impl Node {
 
     /// Returns information for the specified node id using the provided client
     pub async fn from_id(client: Client, id: &str) -> Result<Self, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         Self::from_url(client, req_url.as_str()).await
     }
 
@@ -125,25 +123,21 @@ impl Node {
         data: Vec<u8>,
         id: &str,
     ) -> Result<Node, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         obj_update_from_url!(client, req_url.as_str(), data, NodeResponse, node)
     }
 
     /// Retrieves the Album specific information about this Node
     pub async fn album(&self) -> Result<Album, SmugMugError> {
         let album_uri = self.uris.album.as_ref().ok_or(SmugMugError::NotAnAlbum())?;
-        let req_url = url::Url::parse(API_ORIGIN)?.join(album_uri)?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(SmugMugError::ClientNotFound())?
+            .clone();
+        let req_url = client.api_url(album_uri)?;
 
-        Album::from_url(
-            self.client
-                .as_ref()
-                .ok_or(SmugMugError::ClientNotFound())?
-                .clone(),
-            req_url.as_str(),
-        )
-        .await
+        Album::from_url(client, req_url.as_str()).await
     }
 
     /// Retrieves the album id if this node is an [`Album`] type
@@ -170,7 +164,7 @@ impl Node {
             .child_nodes
             .as_ref()
             .ok_or(SmugMugError::NotAFolder())?;
-        let req_url = url::Url::parse(API_ORIGIN)?.join(children_uri)?;
+        let req_url = client.api_url(children_uri)?;
         let params = vec![("_verbosity", "1")];
 
         let mut album_props: serde_json::Value = serde_json::to_value(&album_props)?;

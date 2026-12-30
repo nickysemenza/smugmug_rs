@@ -12,8 +12,12 @@ use crate::v2::macros::{
     stream_children_from_url,
 };
 use crate::v2::parsers::{from_privacy, is_none_or_empty_str};
-use crate::v2::{API_ORIGIN, Client, Image, ImageWithMetadata, Pages, PrivacyLevel};
+use crate::v2::{
+    Client, Image, ImageWithMetadata, Pages, PrivacyLevel, UploadMetadata, UploadRequest,
+    UploadedImage,
+};
 use async_stream::try_stream;
+use bytes::Bytes;
 use futures::Stream;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -104,9 +108,7 @@ impl Album {
 
     /// Returns information for the specified album id using the provided client
     pub async fn from_id(client: Client, id: &str) -> Result<Self, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         Self::from_url(client, req_url.as_str()).await
     }
 
@@ -217,9 +219,7 @@ impl Album {
         data: Vec<u8>,
         id: &str,
     ) -> Result<Album, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         obj_update_from_url!(client, req_url.as_str(), data, AlbumResponse, album)
     }
 
@@ -260,6 +260,42 @@ impl Album {
             .ok_or(SmugMugError::ClientNotFound())?
             .clone();
         self.set_upload_key_with_client(client, upload_key).await
+    }
+
+    /// Uploads in-memory image bytes into this album using the internal client.
+    pub async fn upload_bytes(
+        &self,
+        file_name: &str,
+        data: Bytes,
+        metadata: UploadMetadata,
+    ) -> Result<UploadedImage, SmugMugError> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(SmugMugError::ClientNotFound())?
+            .clone();
+        let req = UploadRequest::to_album(&self.uri, file_name).with_metadata(metadata);
+        client.upload_bytes(&req, data).await
+    }
+
+    /// Streams a local file into this album without buffering it in memory.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub async fn upload_file(
+        &self,
+        path: &std::path::Path,
+        metadata: UploadMetadata,
+    ) -> Result<UploadedImage, SmugMugError> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(SmugMugError::ClientNotFound())?
+            .clone();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| SmugMugError::InvalidInput("file path has no UTF-8 file name".into()))?;
+        let req = UploadRequest::to_album(&self.uri, file_name).with_metadata(metadata);
+        client.upload_file(&req, path).await
     }
 }
 
@@ -356,11 +392,14 @@ pub(crate) struct AlbumResponse {
     pub(crate) album: Album,
 }
 
-// Expected response from a User request
+// Expected response from a User/Albums request
 #[derive(Deserialize, Debug)]
-struct AlbumsResponse {
-    #[serde(rename = "Album")]
-    albums: Vec<Album>,
+pub(crate) struct AlbumsResponse {
+    #[serde(default, rename = "Album")]
+    pub(crate) albums: Vec<Album>,
+
+    #[serde(rename = "Pages")]
+    pub(crate) pages: Option<Pages>,
 }
 // Expected response for a request to get an Album's images
 #[derive(Deserialize, Debug)]

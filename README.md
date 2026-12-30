@@ -12,6 +12,7 @@ For further details on the Rest API refer to: [SmugMug API Docs](https://api.smu
 ## Features
 
 - Retrieve Basic user information (Read only).
+    - List the user's albums across all pages.
     - List the albums and folders in the user's trash.
 - Retrieve Node information.
     - Can create an Album.
@@ -20,13 +21,17 @@ For further details on the Rest API refer to: [SmugMug API Docs](https://api.smu
     - Can set the upload key.
     - Can list the images contained in an Album.
     - Can list the images together with their EXIF metadata in one paged request.
+    - Upload images into an album with streamed bodies, `Content-MD5` and optional metadata.
 - Retrieve Image information.
-    - Download of the archive image supported.
+    - Download of the archive image supported, including streamed download with size and MD5 verification.
+    - Replace an existing image in place through `upload.smugmug.com`.
     - Retrieve the EXIF/IPTC metadata SmugMug holds for an image.
     - Retrieve and download the largest video rendition of a video.
 - OAuth1 login helpers for getting the Access Token/Secret.
 - Lower level interface for handling more direct communication.
     - Exposes the SmugMug API Rate Limit information.
+    - Injectable API and upload origins via `Client::with_origins` / `Client::builder` for testing.
+    - Error outcome classification (`SmugMugError::outcome`) distinguishing never-sent, declined and uncertain requests.
 
 _The SmugMug API uses OAuth1. This library handles the request signing, and `v2::oauth` has the
 request token, authorize and access token steps for getting the Access Token/Secret_

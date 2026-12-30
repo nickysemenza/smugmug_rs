@@ -6,6 +6,27 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Added `v2::upload` (`UploadTarget`, `UploadMetadata`, `UploadRequest`, `UploadedImage`),
+  `Client::upload_bytes`, `Client::upload_stream`, `Client::upload_file`,
+  `Album::upload_bytes`, `Album::upload_file`, `Image::replace_bytes` and `Image::replace_file`
+  to upload new images and replace existing images through `upload.smugmug.com` with
+  `Content-MD5`, optional metadata headers and `stat: "fail"` handling.
+- Added `RequestOutcome` and `SmugMugError::outcome` / `retry_after_seconds`, plus additive
+  `SmugMugError` variants (`UploadDeclined`, `Uncertain`, `ServiceUnavailable`,
+  `ChecksumMismatch`, `SizeMismatch`, `InvalidInput`), so callers can tell never-sent,
+  declined and uncertain failures apart before retrying uploads.
+- Added `Client::get_binary_stream`, `DownloadedArchive`, `Image::from_uri`,
+  `Image::download_archive_to_writer` and `Image::download_archive_to_writer_with_client` for
+  streamed archive downloads that check `ArchivedSize` and `ArchivedMD5`.
+- Added `ClientOrigins`, `ClientBuilder`, `Client::builder` and `Client::with_origins` to
+  configure injectable API/upload origins and a custom `User-Agent`.
+- Added `User::albums` and `User::albums_with_client` for paged album listing.
+- Added `oauth1_authorization_header_with_params`, `oauth1_request_token_with_url`,
+  `oauth1_authorize_url_with_base` and `oauth1_access_token_with_url`; OAuth1 token
+  requests now send `oauth_callback` and `oauth_verifier` in the `Authorization` header.
+- Manual redirect handling on native targets re-signs OAuth1 headers for SmugMug hosts and
+  omits `Authorization` when following a redirect to a non-SmugMug host.
+
 ## [0.11.0] - 2026-11-27
 
 - **Breaking:** replaced the unmaintained `chrono` crate with `jiff`. Every date/time field

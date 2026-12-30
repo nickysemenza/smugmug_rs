@@ -106,6 +106,19 @@ pub fn oauth1_authorization_header(
     consumer_secret: &str,
     token: Option<(&str, &str)>,
 ) -> String {
+    oauth1_authorization_header_with_params(method, url, consumer_key, consumer_secret, token, &[])
+}
+
+/// Like [`oauth1_authorization_header`], adding extra `oauth_*` protocol parameters (such as
+/// `oauth_callback` or `oauth_verifier`) to both the signature and the `Authorization` header.
+pub fn oauth1_authorization_header_with_params(
+    method: &str,
+    url: &url::Url,
+    consumer_key: &str,
+    consumer_secret: &str,
+    token: Option<(&str, &str)>,
+    extra_oauth_params: &[(&str, &str)],
+) -> String {
     let nonce: String = rand::rng()
         .sample_iter(Alphanumeric)
         .take(32)
@@ -118,18 +131,21 @@ pub fn oauth1_authorization_header(
         consumer_key,
         consumer_secret,
         token,
+        extra_oauth_params,
         &nonce,
         &timestamp,
     )
 }
 
 // Creates the Authorization header with the given nonce and timestamp
+#[allow(clippy::too_many_arguments)]
 fn oauth1_authorization_header_with(
     method: &str,
     url: &url::Url,
     consumer_key: &str,
     consumer_secret: &str,
     token: Option<(&str, &str)>,
+    extra_oauth_params: &[(&str, &str)],
     nonce: &str,
     timestamp: &str,
 ) -> String {
@@ -143,6 +159,7 @@ fn oauth1_authorization_header_with(
     if let Some((token, _)) = token {
         oauth_params.push(("oauth_token", token));
     }
+    oauth_params.extend_from_slice(extra_oauth_params);
 
     // The signature covers the query too, but the url itself is signed without it
     let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
@@ -182,13 +199,32 @@ pub async fn oauth1_request_token(
     consumer_secret: &str,
     callback: &str,
 ) -> Result<OAuth1Token, SmugMugError> {
-    request_oauth1_token(
-        reqwest::Method::POST,
+    oauth1_request_token_with_url(
         OAUTH1_REQUEST_TOKEN_URL,
+        consumer_key,
+        consumer_secret,
+        callback,
+        None,
+    )
+    .await
+}
+
+/// Like [`oauth1_request_token`], with an injectable endpoint URL and optional `User-Agent`.
+pub async fn oauth1_request_token_with_url(
+    request_token_url: &str,
+    consumer_key: &str,
+    consumer_secret: &str,
+    callback: &str,
+    user_agent: Option<&str>,
+) -> Result<OAuth1Token, SmugMugError> {
+    request_oauth1_token(
+        reqwest::Method::GET,
+        request_token_url,
         &[("oauth_callback", callback)],
         consumer_key,
         consumer_secret,
         None,
+        user_agent,
     )
     .await
 }
@@ -201,8 +237,18 @@ pub fn oauth1_authorize_url(
     access: &str,
     permissions: &str,
 ) -> Result<url::Url, SmugMugError> {
+    oauth1_authorize_url_with_base(OAUTH1_AUTHORIZE_URL, request_token, access, permissions)
+}
+
+/// Like [`oauth1_authorize_url`], with an injectable authorize endpoint URL.
+pub fn oauth1_authorize_url_with_base(
+    authorize_url: &str,
+    request_token: &OAuth1Token,
+    access: &str,
+    permissions: &str,
+) -> Result<url::Url, SmugMugError> {
     Ok(url::Url::parse_with_params(
-        OAUTH1_AUTHORIZE_URL,
+        authorize_url,
         &[
             ("oauth_token", request_token.token.as_str()),
             ("access", access),
@@ -219,13 +265,34 @@ pub async fn oauth1_access_token(
     request_token: &OAuth1Token,
     verifier: &str,
 ) -> Result<OAuth1Token, SmugMugError> {
+    oauth1_access_token_with_url(
+        OAUTH1_ACCESS_TOKEN_URL,
+        consumer_key,
+        consumer_secret,
+        request_token,
+        verifier,
+        None,
+    )
+    .await
+}
+
+/// Like [`oauth1_access_token`], with an injectable endpoint URL and optional `User-Agent`.
+pub async fn oauth1_access_token_with_url(
+    access_token_url: &str,
+    consumer_key: &str,
+    consumer_secret: &str,
+    request_token: &OAuth1Token,
+    verifier: &str,
+    user_agent: Option<&str>,
+) -> Result<OAuth1Token, SmugMugError> {
     request_oauth1_token(
         reqwest::Method::GET,
-        OAUTH1_ACCESS_TOKEN_URL,
+        access_token_url,
         &[("oauth_verifier", verifier)],
         consumer_key,
         consumer_secret,
         Some((&request_token.token, &request_token.secret)),
+        user_agent,
     )
     .await
 }
@@ -235,27 +302,58 @@ pub async fn oauth1_access_token(
 async fn request_oauth1_token(
     method: reqwest::Method,
     url: &str,
-    query: &[(&str, &str)],
+    extra_oauth_params: &[(&str, &str)],
     consumer_key: &str,
     consumer_secret: &str,
     token: Option<(&str, &str)>,
+    user_agent: Option<&str>,
 ) -> Result<OAuth1Token, SmugMugError> {
-    let req_url = url::Url::parse_with_params(url, query)?;
-    let auth_header = oauth1_authorization_header(
+    let req_url = url::Url::parse(url)?;
+    let auth_header = oauth1_authorization_header_with_params(
         method.as_str(),
         &req_url,
         consumer_key,
         consumer_secret,
         token,
+        extra_oauth_params,
     );
-    let resp = reqwest::Client::new()
+    let mut client_builder = reqwest::Client::builder();
+    if let Some(ua) = user_agent {
+        client_builder = client_builder.user_agent(ua);
+    }
+    let http_client = client_builder.build()?;
+    let resp = http_client
         .request(method, req_url)
         .header("Authorization", auth_header)
         .send()
-        .await?
-        .error_for_status()?
-        .text()
         .await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        return Err(SmugMugError::ApiResponseTooManyRequests(retry_after));
+    }
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        return Err(SmugMugError::ServiceUnavailable { retry_after });
+    }
+    if status.is_client_error() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(SmugMugError::Auth(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            body
+        )));
+    }
+    let resp = resp.error_for_status()?.text().await?;
     parse_token_response(&resp)
 }
 
@@ -263,12 +361,19 @@ async fn request_oauth1_token(
 fn parse_token_response(resp: &str) -> Result<OAuth1Token, SmugMugError> {
     let mut token = None;
     let mut secret = None;
+    let mut callback_confirmed = None;
     for (k, v) in url::form_urlencoded::parse(resp.as_bytes()) {
         match k.as_ref() {
             "oauth_token" => token = Some(v.into_owned()),
             "oauth_token_secret" => secret = Some(v.into_owned()),
+            "oauth_callback_confirmed" => callback_confirmed = Some(v.into_owned()),
             _ => {}
         }
+    }
+    if matches!(callback_confirmed.as_deref(), Some("false")) {
+        return Err(SmugMugError::Auth(
+            "OAuth callback was not confirmed".to_string(),
+        ));
     }
     match (token, secret) {
         (Some(token), Some(secret)) => Ok(OAuth1Token { token, secret }),
@@ -337,6 +442,7 @@ mod tests {
             CONSUMER_KEY,
             CONSUMER_SECRET,
             Some((TOKEN, TOKEN_SECRET)),
+            &[],
             NONCE,
             TIMESTAMP,
         );
@@ -348,6 +454,94 @@ mod tests {
         assert!(header.contains(&format!("oauth_token=\"{}\"", TOKEN)));
         // Query params are signed but not sent in the header
         assert!(!header.contains("status"));
+    }
+
+    // OAuth Core 1.0a Appendix A.5.1 / RFC 5849 example
+    #[test]
+    fn oauth1_signature_matches_rfc5849_photos_vector() {
+        let url = url::Url::parse_with_params(
+            "http://photos.example.net/photos",
+            &[("file", "vacation.jpg"), ("size", "original")],
+        )
+        .unwrap();
+        let header = oauth1_authorization_header_with(
+            "GET",
+            &url,
+            "dpf43f3p2l4k3l03",
+            "kd94hf93k423kf44",
+            Some(("nnch734d00sl2jdk", "pfkkdhi9sl3r4s00")),
+            &[],
+            "kllo9940pd9333jh",
+            "1191242096",
+        );
+        let expected_sig = "tR3+Ty81lMeYAr/Fid0kMTYa/WM=";
+        assert!(header.contains(&format!("oauth_signature=\"{}\"", url_encode(expected_sig))));
+        assert!(!header.contains("vacation.jpg"));
+    }
+
+    // RFC 5849 section 3.4.1.1 / 3.4.1.3.2: duplicate keys, special characters, default port
+    #[test]
+    fn oauth1_signature_encodes_special_chars_and_sorts_duplicate_keys() {
+        let params = [
+            ("b5", "=%3D"),
+            ("a3", "a"),
+            ("c@", ""),
+            ("a2", "r b"),
+            ("oauth_consumer_key", "9djdj82h48djs9d2"),
+            ("oauth_token", "kkk9d7dh3k39sjv7"),
+            ("oauth_signature_method", "HMAC-SHA1"),
+            ("oauth_timestamp", "137131201"),
+            ("oauth_nonce", "7d8f3e4a"),
+            ("c2", ""),
+            ("a3", "2 q"),
+        ];
+        // Verified against the published RFC 5849 section 3.4.1.1 base string with key
+        // "j49sk3j29djd&dh893hdasih9" (without oauth_version).
+        let sig = oauth1_signature(
+            "POST",
+            "http://example.com/r%20v/X",
+            &params,
+            "j49sk3j29djd",
+            Some("dh893hdasih9"),
+        );
+        assert_eq!(sig, "7pZa5VxaLubJEorAZrLQn7dUhOI=");
+
+        // Default port :80 is stripped by url::Url before signing (header includes oauth_version=1.0)
+        let url_with_port = url::Url::parse(
+            "http://example.com:80/r%20v/X?a3=a&a3=2%20q&b5=%3D%253D&c%40=&a2=r%20b&c2=",
+        )
+        .unwrap();
+        let header = oauth1_authorization_header_with(
+            "POST",
+            &url_with_port,
+            "9djdj82h48djs9d2",
+            "j49sk3j29djd",
+            Some(("kkk9d7dh3k39sjv7", "dh893hdasih9")),
+            &[],
+            "7d8f3e4a",
+            "137131201",
+        );
+        assert!(header.contains(&format!(
+            "oauth_signature=\"{}\"",
+            url_encode("ZMNPiXdDHpWF9S8HelZ4RdxzPx0=")
+        )));
+    }
+
+    #[test]
+    fn oauth1_header_includes_callback_in_header_and_signature() {
+        let url = url::Url::parse(OAUTH1_REQUEST_TOKEN_URL).unwrap();
+        let header = oauth1_authorization_header_with(
+            "GET",
+            &url,
+            CONSUMER_KEY,
+            CONSUMER_SECRET,
+            None,
+            &[("oauth_callback", "http://127.0.0.1:12345/")],
+            NONCE,
+            TIMESTAMP,
+        );
+        assert!(header.contains("oauth_callback=\"http%3A%2F%2F127.0.0.1%3A12345%2F\""));
+        assert!(!header.contains("oauth_token="));
     }
 
     #[test]
@@ -369,6 +563,12 @@ mod tests {
         assert_eq!(token.token, "abc");
         assert_eq!(token.secret, "d+ef");
         assert!(parse_token_response("oauth_problem=bad").is_err());
+        assert!(
+            parse_token_response(
+                "oauth_token=abc&oauth_token_secret=def&oauth_callback_confirmed=false"
+            )
+            .is_err()
+        );
     }
 
     #[test]

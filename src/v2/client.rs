@@ -7,29 +7,124 @@
  */
 use crate::v2::errors::SmugMugError;
 use crate::v2::oauth::oauth1_authorization_header;
+use crate::v2::upload::{UploadedImage, parse_upload_response};
 use bytes::Bytes;
+use futures::{Stream, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
 use num_enum::TryFromPrimitive;
 use reqwest::Response as ReqwestResponse;
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-// Root SmugMug API
-pub(crate) const API_ORIGIN: &str = "https://api.smugmug.com";
+/// Default SmugMug REST API origin.
+pub const API_ORIGIN: &str = "https://api.smugmug.com";
 
-// Builds a full API url from a uri (which may already carry a query, such as a `Pages.NextPage`
-// uri) and adds any of the given params whose key isn't already in the query.  If a key is
-// given more than once, the first value is used.
+/// Default SmugMug upload origin.
+pub const UPLOAD_ORIGIN: &str = "https://upload.smugmug.com";
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_REDIRECTS: usize = 5;
+
+/// Base URLs used by [`Client`] when talking to SmugMug.
+///
+/// Defaults to SmugMug's production origins; override in tests to point at a local server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientOrigins {
+    pub api: String,
+    pub upload: String,
+}
+
+impl Default for ClientOrigins {
+    fn default() -> Self {
+        Self {
+            api: API_ORIGIN.to_string(),
+            upload: UPLOAD_ORIGIN.to_string(),
+        }
+    }
+}
+
+/// Builder for configuring a [`Client`] with custom origins or a custom `User-Agent`.
+#[derive(Clone, Debug)]
+pub struct ClientBuilder {
+    creds: Creds,
+    origins: ClientOrigins,
+    user_agent: Option<String>,
+}
+
+impl ClientBuilder {
+    /// Overrides the API and upload base URLs (e.g. for local fake-server tests).
+    pub fn origins(mut self, origins: ClientOrigins) -> Self {
+        self.origins = origins;
+        self
+    }
+
+    /// Sets the `User-Agent` header sent on every request made by this client.
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    /// Builds the configured [`Client`].
+    pub fn build(self) -> Result<Client, SmugMugError> {
+        let api_origin_url = url::Url::parse(&self.origins.api)?;
+        let upload_origin_url = url::Url::parse(&self.origins.upload)?;
+        let https_client = build_http_client(self.user_agent.as_deref())?;
+        Ok(Client {
+            inner: Arc::new(ClientRef {
+                creds: self.creds,
+                https_client,
+                origins: self.origins,
+                api_origin_url,
+                upload_origin_url,
+                last_rate_window: RwLock::new(Arc::new(RateLimitWindow::default())),
+            }),
+        })
+    }
+}
+
+fn build_http_client(user_agent: Option<&str>) -> Result<reqwest::Client, SmugMugError> {
+    let mut builder = reqwest::Client::builder();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        // Redirects are followed manually so OAuth1 headers are re-signed for SmugMug hosts
+        // and stripped before following any redirect to a third-party host.
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    Ok(builder.build()?)
+}
+
+/// Returns `true` if `url` is an HTTPS URL on `smugmug.com` or one of its subdomains
+/// (including `api.smugmug.com`, `secure.smugmug.com`, `upload.smugmug.com` and member hosts).
+pub(crate) fn is_smugmug_host(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "smugmug.com" || host.ends_with(".smugmug.com")
+}
+
+// Builds a full API url from an origin and uri (which may already carry a query, such as a
+// `Pages.NextPage` uri) and adds any of the given params whose key isn't already in the query.
+// If a key is given more than once, the first value is used.
 //
 // SmugMug's `NextPage` keeps `start`/`count` but drops other params such as `_verbosity`,
 // `_expandmethod` and sometimes `_expand`, so paging has to put them back.
-pub(crate) fn api_url_with_params(
+pub(crate) fn url_with_params(
+    origin: &str,
     uri: &str,
     params: &ApiParams<'_>,
 ) -> Result<url::Url, SmugMugError> {
-    let mut req_url = url::Url::parse(API_ORIGIN)?.join(uri)?;
+    let mut req_url = url::Url::parse(origin)?.join(uri)?;
     let mut existing: Vec<String> = req_url.query_pairs().map(|(k, _)| k.into_owned()).collect();
     let mut missing = Vec::new();
     for (k, v) in params {
@@ -44,6 +139,14 @@ pub(crate) fn api_url_with_params(
     Ok(req_url)
 }
 
+#[cfg(test)]
+pub(crate) fn api_url_with_params(
+    uri: &str,
+    params: &ApiParams<'_>,
+) -> Result<url::Url, SmugMugError> {
+    url_with_params(API_ORIGIN, uri, params)
+}
+
 /// Handles the lower level communication with the SmugMug REST API.
 #[derive(Default, Clone)]
 pub struct Client {
@@ -56,6 +159,37 @@ impl Client {
         Self {
             inner: Arc::new(ClientRef::new(creds)),
         }
+    }
+
+    /// Creates a [`ClientBuilder`] to configure custom origins or a `User-Agent`.
+    pub fn builder(creds: Creds) -> ClientBuilder {
+        ClientBuilder {
+            creds,
+            origins: ClientOrigins::default(),
+            user_agent: None,
+        }
+    }
+
+    /// Creates a new SmugMug client instance pointing at custom API and upload origins.
+    pub fn with_origins(creds: Creds, origins: ClientOrigins) -> Result<Self, SmugMugError> {
+        Self::builder(creds).origins(origins).build()
+    }
+
+    /// Returns the configured API and upload origins.
+    pub fn origins(&self) -> &ClientOrigins {
+        &self.inner.origins
+    }
+
+    pub(crate) fn api_url(&self, uri: &str) -> Result<url::Url, SmugMugError> {
+        Ok(self.inner.api_origin_url.join(uri)?)
+    }
+
+    pub(crate) fn api_url_with_params(
+        &self,
+        uri: &str,
+        params: &ApiParams<'_>,
+    ) -> Result<url::Url, SmugMugError> {
+        url_with_params(&self.inner.origins.api, uri, params)
     }
 
     /// Performs a GET request to the SmugMug API
@@ -74,6 +208,18 @@ impl Client {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<Bytes>, SmugMugError> {
         self.inner.get_binary_data(url, params).await
+    }
+
+    /// Performs a GET request for binary data and streams the response body in chunks.
+    ///
+    /// OAuth credentials are only sent to SmugMug hosts (and this client's configured origins),
+    /// including across redirects.
+    pub async fn get_binary_stream(
+        &self,
+        url: &str,
+        params: Option<&ApiParams<'_>>,
+    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>>, SmugMugError> {
+        self.inner.get_binary_stream(url, params).await
     }
 
     /// Performs a PATCH request to the SmugMug API
@@ -96,6 +242,18 @@ impl Client {
         self.inner.post::<T>(url, data, params).await
     }
 
+    pub(crate) async fn send_upload_request(
+        &self,
+        headers: HeaderMap,
+        body: reqwest::Body,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] started: Option<
+            Arc<AtomicBool>,
+        >,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))] started: Option<()>,
+    ) -> Result<UploadedImage, SmugMugError> {
+        self.inner.send_upload_request(headers, body, started).await
+    }
+
     /// Retrieves the last update for the API rate limit information.  This will return none if
     /// a get/post/patch API call hasn't been made yet.
     ///
@@ -116,23 +274,100 @@ impl Client {
 }
 
 // Internal representation of the client
-#[derive(Default)]
 struct ClientRef {
     creds: Creds,
     https_client: reqwest::Client,
+    origins: ClientOrigins,
+    api_origin_url: url::Url,
+    upload_origin_url: url::Url,
     last_rate_window: RwLock<Arc<RateLimitWindow>>,
+}
+
+impl Default for ClientRef {
+    fn default() -> Self {
+        Self::new(Creds::default())
+    }
 }
 
 impl ClientRef {
     // Creates a new SmugMug client instance from the provided credentials
     fn new(creds: Creds) -> Self {
+        let origins = ClientOrigins::default();
+        let api_origin_url = url::Url::parse(&origins.api).expect("default API origin is valid");
+        let upload_origin_url =
+            url::Url::parse(&origins.upload).expect("default upload origin is valid");
+        let https_client = build_http_client(None).unwrap_or_else(|_| reqwest::Client::new());
         Self {
             creds,
-            https_client: reqwest::Client::new(),
-            last_rate_window: RwLock::new(Arc::new(RateLimitWindow {
-                ..Default::default()
-            })),
+            https_client,
+            origins,
+            api_origin_url,
+            upload_origin_url,
+            last_rate_window: RwLock::new(Arc::new(RateLimitWindow::default())),
         }
+    }
+
+    fn should_send_oauth(&self, url: &url::Url) -> bool {
+        if is_smugmug_host(url) {
+            return true;
+        }
+        let origin = url.origin();
+        origin == self.api_origin_url.origin() || origin == self.upload_origin_url.origin()
+    }
+
+    // Sends a GET request, following redirects manually on native targets so OAuth headers are
+    // re-signed for SmugMug hosts and omitted on redirects to external hosts.
+    async fn send_get(
+        &self,
+        initial_url: url::Url,
+        accept_json: bool,
+    ) -> Result<ReqwestResponse, SmugMugError> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.send_single_get(initial_url, accept_json).await
+        }
+
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let mut current_url = initial_url;
+            let mut redirects = 0usize;
+
+            loop {
+                let resp = self
+                    .send_single_get(current_url.clone(), accept_json)
+                    .await?;
+                if resp.status().is_redirection()
+                    && let Some(location) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    if redirects >= MAX_REDIRECTS {
+                        return Err(SmugMugError::Uncertain("too many redirects".to_string()));
+                    }
+                    redirects += 1;
+                    current_url = current_url.join(location)?;
+                    continue;
+                }
+                return Ok(resp);
+            }
+        }
+    }
+
+    async fn send_single_get(
+        &self,
+        url: url::Url,
+        accept_json: bool,
+    ) -> Result<ReqwestResponse, SmugMugError> {
+        let mut req = self.https_client.get(url.clone());
+        if accept_json {
+            req = req.header("Accept", "application/json");
+        }
+        if self.creds.are_all_tokens_available() && self.should_send_oauth(&url) {
+            let auth_header = self.creds.create_oauth1_header("GET", &url)?;
+            req = req.header("Authorization", auth_header);
+        }
+        Ok(req.send().await?)
     }
 
     // Performs a GET request to the SmugMug API
@@ -142,26 +377,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<T>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
-
-        // If we are in read-only mode we have to do this a little different.  Since other functions
-        // require Oauth1 singing, this is only needed for get.
-        let resp = if self.creds.are_all_tokens_available() {
-            let auth_header = self.creds.create_oauth1_header("GET", &req_url)?;
-            self.https_client
-                .clone()
-                .get(req_url)
-                .header("Accept", "application/json")
-                .header("Authorization", auth_header)
-                .send()
-                .await?
-        } else {
-            self.https_client
-                .clone()
-                .get(req_url)
-                .header("Accept", "application/json")
-                .send()
-                .await?
-        };
+        let resp = self.send_get(req_url, true).await?;
         self.handle_json_response(resp).await
     }
 
@@ -172,20 +388,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<Bytes>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
-
-        // If we are in read-only mode we have to do this a little different.  Since other functions
-        // require Oauth1 singing, this is only needed for get.
-        let resp = if self.creds.are_all_tokens_available() {
-            let auth_header = self.creds.create_oauth1_header("GET", &req_url)?;
-            self.https_client
-                .clone()
-                .get(req_url)
-                .header("Authorization", auth_header)
-                .send()
-                .await?
-        } else {
-            self.https_client.clone().get(req_url).send().await?
-        };
+        let resp = self.send_get(req_url, false).await?;
 
         // Rate Limits aren't returned for this kind of call
 
@@ -200,6 +403,18 @@ impl ClientRef {
             }),
             Err(err) => Err(err.into()),
         }
+    }
+
+    // Performs a GET request for binary data and returns a chunk stream
+    async fn get_binary_stream(
+        &self,
+        url: &str,
+        params: Option<&ApiParams<'_>>,
+    ) -> Result<impl Stream<Item = Result<Bytes, SmugMugError>>, SmugMugError> {
+        let req_url = self.create_req(url, params)?;
+        let resp = self.send_get(req_url, false).await?;
+        self.error_on_http_status(&resp, None)?;
+        Ok(resp.bytes_stream().map_err(SmugMugError::from))
     }
 
     // Performs a PATCH request to the SmugMug API
@@ -246,6 +461,54 @@ impl ClientRef {
         self.handle_json_response(resp).await
     }
 
+    async fn send_upload_request(
+        &self,
+        headers: HeaderMap,
+        body: reqwest::Body,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] started: Option<
+            Arc<AtomicBool>,
+        >,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))] _started: Option<()>,
+    ) -> Result<UploadedImage, SmugMugError> {
+        let upload_url = self.upload_origin_url.join("/")?;
+        let auth_header = self.creds.create_oauth1_header("POST", &upload_url)?;
+        let resp = self
+            .https_client
+            .post(upload_url)
+            .headers(headers)
+            .header("Authorization", auth_header)
+            .body(body)
+            .send()
+            .await;
+
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(err) => {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                let body_started = started
+                    .as_ref()
+                    .map(|flag| flag.load(Ordering::SeqCst))
+                    .unwrap_or(!err.is_connect() && !err.is_builder());
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                let body_started = !err.is_builder();
+
+                if body_started {
+                    return Err(SmugMugError::Uncertain(err.to_string()));
+                }
+                return Err(SmugMugError::Request(err));
+            }
+        };
+
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let resp_body = resp
+            .bytes()
+            .await
+            .map_err(|err| SmugMugError::Uncertain(format!("reading upload response: {err}")))?;
+
+        parse_upload_response(status, &resp_headers, &resp_body)
+    }
+
     // Parse the rate limit headers that are returned.
     fn extract_rate_limits_from_response(&self, resp: &ReqwestResponse) -> Arc<RateLimitWindow> {
         // Extract the rate limits
@@ -270,13 +533,22 @@ impl ClientRef {
         resp: &ReqwestResponse,
         rate_limit: Option<&RateLimitWindow>,
     ) -> Result<(), SmugMugError> {
-        let _ = resp.error_for_status_ref().map_err(|v| {
-            match rate_limit.and_then(|v| v.retry_after_seconds()) {
-                Some(retry_after) if resp.status().as_u16() == 429 => {
-                    SmugMugError::ApiResponseTooManyRequests(retry_after)
-                }
-                _ => SmugMugError::from(v),
-            }
+        let retry_after = rate_limit
+            .and_then(|v| v.retry_after_seconds())
+            .or_else(|| {
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok())
+            });
+        let status = resp.status().as_u16();
+        let _ = resp.error_for_status_ref().map_err(|v| match status {
+            429 => match retry_after {
+                Some(secs) => SmugMugError::ApiResponseTooManyRequests(secs),
+                None => SmugMugError::from(v),
+            },
+            503 => SmugMugError::ServiceUnavailable { retry_after },
+            _ => SmugMugError::from(v),
         })?;
         Ok(())
     }
@@ -676,5 +948,28 @@ mod tests {
                 ("_verbosity".to_string(), "1".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn recognizes_only_https_smugmug_hosts() {
+        for ok in [
+            "https://api.smugmug.com/api/v2!authuser",
+            "https://secure.smugmug.com/services/oauth/1.0a/getRequestToken/",
+            "https://upload.smugmug.com/",
+            "https://photos.smugmug.com/photos/i-abc/0/O/photo.jpg",
+            "https://smugmug.com/",
+        ] {
+            let url = url::Url::parse(ok).unwrap();
+            assert!(is_smugmug_host(&url), "expected SmugMug host: {ok}");
+        }
+        for bad in [
+            "http://api.smugmug.com/api/v2!authuser",
+            "https://evilsmugmug.com/photo.jpg",
+            "https://smugmug.com.evil.example/photo.jpg",
+            "https://cdn.example.com/photo.jpg",
+        ] {
+            let url = url::Url::parse(bad).unwrap();
+            assert!(!is_smugmug_host(&url), "expected non-SmugMug host: {bad}");
+        }
     }
 }
