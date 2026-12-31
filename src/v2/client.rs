@@ -16,20 +16,86 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::sync::{Arc, RwLock};
 
-// Root SmugMug API
-pub(crate) const API_ORIGIN: &str = "https://api.smugmug.com";
+/// Default SmugMug REST API origin.
+pub const API_ORIGIN: &str = "https://api.smugmug.com";
 
-// Builds a full API url from a uri (which may already carry a query, such as a `Pages.NextPage`
-// uri) and adds any of the given params whose key isn't already in the query.  If a key is
-// given more than once, the first value is used.
+/// Default SmugMug upload origin.
+pub const UPLOAD_ORIGIN: &str = "https://upload.smugmug.com";
+
+/// Base URLs used by [`Client`] when talking to SmugMug.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientOrigins {
+    pub api: String,
+    pub upload: String,
+}
+
+impl Default for ClientOrigins {
+    fn default() -> Self {
+        Self {
+            api: API_ORIGIN.to_string(),
+            upload: UPLOAD_ORIGIN.to_string(),
+        }
+    }
+}
+
+/// Builder for configuring a [`Client`] with custom origins or a custom `User-Agent`.
+#[derive(Clone, Debug)]
+pub struct ClientBuilder {
+    creds: Creds,
+    origins: ClientOrigins,
+    user_agent: Option<String>,
+}
+
+impl ClientBuilder {
+    /// Overrides the API and upload base URLs (e.g. for local fake-server tests).
+    pub fn origins(mut self, origins: ClientOrigins) -> Self {
+        self.origins = origins;
+        self
+    }
+
+    /// Sets the `User-Agent` header sent on every request made by this client.
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    /// Builds the configured [`Client`].
+    pub fn build(self) -> Result<Client, SmugMugError> {
+        let api_origin_url = url::Url::parse(&self.origins.api)?;
+        let _ = url::Url::parse(&self.origins.upload)?;
+        let https_client = build_http_client(self.user_agent.as_deref())?;
+        Ok(Client {
+            inner: Arc::new(ClientRef {
+                creds: self.creds,
+                https_client,
+                origins: self.origins,
+                api_origin_url,
+                last_rate_window: RwLock::new(Arc::new(RateLimitWindow::default())),
+            }),
+        })
+    }
+}
+
+fn build_http_client(user_agent: Option<&str>) -> Result<reqwest::Client, SmugMugError> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    Ok(builder.build()?)
+}
+
+// Builds a full API url from an origin and uri (which may already carry a query, such as a
+// `Pages.NextPage` uri) and adds any of the given params whose key isn't already in the query.
+// If a key is given more than once, the first value is used.
 //
 // SmugMug's `NextPage` keeps `start`/`count` but drops other params such as `_verbosity`,
 // `_expandmethod` and sometimes `_expand`, so paging has to put them back.
-pub(crate) fn api_url_with_params(
+pub(crate) fn url_with_params(
+    origin: &url::Url,
     uri: &str,
     params: &ApiParams<'_>,
 ) -> Result<url::Url, SmugMugError> {
-    let mut req_url = url::Url::parse(API_ORIGIN)?.join(uri)?;
+    let mut req_url = origin.join(uri)?;
     let mut existing: Vec<String> = req_url.query_pairs().map(|(k, _)| k.into_owned()).collect();
     let mut missing = Vec::new();
     for (k, v) in params {
@@ -56,6 +122,32 @@ impl Client {
         Self {
             inner: Arc::new(ClientRef::new(creds)),
         }
+    }
+
+    /// Creates a [`ClientBuilder`] to configure custom origins or a `User-Agent`.
+    pub fn builder(creds: Creds) -> ClientBuilder {
+        ClientBuilder {
+            creds,
+            origins: ClientOrigins::default(),
+            user_agent: None,
+        }
+    }
+
+    /// Returns the configured API and upload origins.
+    pub fn origins(&self) -> &ClientOrigins {
+        &self.inner.origins
+    }
+
+    pub(crate) fn api_url(&self, uri: &str) -> Result<url::Url, SmugMugError> {
+        Ok(self.inner.api_origin_url.join(uri)?)
+    }
+
+    pub(crate) fn api_url_with_params(
+        &self,
+        uri: &str,
+        params: &ApiParams<'_>,
+    ) -> Result<url::Url, SmugMugError> {
+        url_with_params(&self.inner.api_origin_url, uri, params)
     }
 
     /// Performs a GET request to the SmugMug API
@@ -116,22 +208,31 @@ impl Client {
 }
 
 // Internal representation of the client
-#[derive(Default)]
 struct ClientRef {
     creds: Creds,
     https_client: reqwest::Client,
+    origins: ClientOrigins,
+    api_origin_url: url::Url,
     last_rate_window: RwLock<Arc<RateLimitWindow>>,
+}
+
+impl Default for ClientRef {
+    fn default() -> Self {
+        Self::new(Creds::default())
+    }
 }
 
 impl ClientRef {
     // Creates a new SmugMug client instance from the provided credentials
     fn new(creds: Creds) -> Self {
+        let origins = ClientOrigins::default();
+        let api_origin_url = url::Url::parse(&origins.api).expect("default API origin is valid");
         Self {
             creds,
-            https_client: reqwest::Client::new(),
-            last_rate_window: RwLock::new(Arc::new(RateLimitWindow {
-                ..Default::default()
-            })),
+            https_client: build_http_client(None).unwrap_or_else(|_| reqwest::Client::new()),
+            origins,
+            api_origin_url,
+            last_rate_window: RwLock::new(Arc::new(RateLimitWindow::default())),
         }
     }
 
@@ -606,6 +707,10 @@ mod tests {
 
     fn query(url: &url::Url) -> Vec<(String, String)> {
         url.query_pairs().into_owned().collect()
+    }
+
+    fn api_url_with_params(uri: &str, params: &ApiParams<'_>) -> Result<url::Url, SmugMugError> {
+        url_with_params(&url::Url::parse(API_ORIGIN)?, uri, params)
     }
 
     #[test]

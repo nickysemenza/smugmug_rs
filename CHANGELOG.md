@@ -6,6 +6,10 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Added `API_ORIGIN`, `UPLOAD_ORIGIN`, `ClientOrigins`, `ClientBuilder`, `Client::builder` and
+  `Client::origins` to configure custom API/upload origins and a custom `User-Agent` used across
+  all client requests and paged listings.
+
 ## [0.11.0] - 2026-11-27
 
 - **Breaking:** replaced the unmaintained `chrono` crate with `jiff`. Every date/time field

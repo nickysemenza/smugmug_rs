@@ -12,7 +12,7 @@ use crate::v2::macros::{
     stream_children_from_url,
 };
 use crate::v2::parsers::{from_privacy, is_none_or_empty_str};
-use crate::v2::{API_ORIGIN, Client, Image, ImageWithMetadata, Pages, PrivacyLevel};
+use crate::v2::{Client, Image, ImageWithMetadata, Pages, PrivacyLevel};
 use async_stream::try_stream;
 use futures::Stream;
 use jiff::Timestamp;
@@ -104,9 +104,7 @@ impl Album {
 
     /// Returns information for the specified album id using the provided client
     pub async fn from_id(client: Client, id: &str) -> Result<Self, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         Self::from_url(client, req_url.as_str()).await
     }
 
@@ -217,9 +215,7 @@ impl Album {
         data: Vec<u8>,
         id: &str,
     ) -> Result<Album, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         obj_update_from_url!(client, req_url.as_str(), data, AlbumResponse, album)
     }
 
