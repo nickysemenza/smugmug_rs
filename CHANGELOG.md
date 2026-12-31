@@ -12,7 +12,10 @@ workflow publishes it as the GitHub release notes for the version's tag.
   metadata headers.
 - Added `Client::get_binary_stream`, `DownloadedArchive`, `Image::download_archive_to_writer`
   and `Image::download_archive_to_writer_with_client` for streamed archive downloads that verify
-  `ArchivedSize` and `ArchivedMD5` and require a 2xx HTTP response.
+  `ArchivedSize` and `ArchivedMD5`.
+- Existing buffered download APIs (`Client::get_binary_data` and the `Image::get_archive` /
+  `LargestVideo::download` methods built on it), along with `Client::get_binary_stream`, now
+  require a 2xx HTTP response; redirect policy is unchanged.
 - Hardened OAuth1 token requests: `oauth_callback` and `oauth_verifier` are now sent in the
   signed `Authorization` header, `oauth1_request_token` requires `oauth_callback_confirmed=true`
   and non-empty tokens, native targets disable redirects and enforce a 30-second timeout, and
