@@ -6,6 +6,12 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Added `Client::get_binary_stream`, `DownloadedArchive`, `Image::from_uri`,
+  `Image::download_archive_to_writer` and `Image::download_archive_to_writer_with_client` for
+  streamed archive downloads that check `ArchivedSize` and `ArchivedMD5` (with new
+  `ChecksumMismatch` and `SizeMismatch` errors).
+- Native GET requests now follow redirects manually, re-signing OAuth1 headers for SmugMug
+  and configured origins and omitting `Authorization` on redirects to other hosts.
 - Added `v2::upload` (`UploadTarget`, `UploadMetadata`, `UploadRequest`, `UploadedImage`),
   `Client::upload_bytes`, `Client::upload_stream` and `Client::upload_file` to upload new images
   and replace existing images through `upload.smugmug.com` with `Content-MD5` and optional

@@ -13,7 +13,7 @@ use base64::prelude::*;
 use futures::{StreamExt, pin_mut};
 use serde_json::json;
 use smugmug::v2::{
-    Client, ClientOrigins, CreateAlbumProps, Creds, Node, NodeTypeFilters, RequestOutcome,
+    Client, ClientOrigins, CreateAlbumProps, Creds, Image, Node, NodeTypeFilters, RequestOutcome,
     SmugMugError, SortDirection, SortMethod, UploadMetadata, UploadRequest, User,
 };
 use std::collections::HashMap;
@@ -421,4 +421,89 @@ async fn writes_refuse_off_origin_urls_and_sanitize_api_errors() {
 
     h_api.abort();
     h_other.abort();
+}
+
+#[tokio::test]
+async fn archive_download_verifies_size_and_md5_and_strips_oauth_on_external_redirect() {
+    let payload = b"original-raw-image-payload-bytes".to_vec();
+    let good_md5 = format!("{:x}", md5::compute(&payload));
+    let payload_cdn = payload.clone();
+    let (cdn_origin, cdn_captured, h_cdn) =
+        spawn_fake_server(move |_| FakeReply::status("200 OK", vec![], payload_cdn.clone())).await;
+
+    let cdn_url = format!("{cdn_origin}/archive.jpg");
+    let md5_bg = good_md5.clone();
+    let payload_len = payload.len() as u64;
+    let (api_origin, api_captured, h_api) = spawn_fake_server(move |req| {
+        if req.target.starts_with("/api/v2/image/ImgKey1") {
+            FakeReply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Image": {
+                        "Uri": "/api/v2/image/ImgKey1-0",
+                        "Title": "Sunset",
+                        "Altitude": 0,
+                        "Format": "JPG",
+                        "FileName": "photo.jpg",
+                        "ImageKey": "ImgKey1",
+                        "KeywordArray": [],
+                        "ArchivedUri": "/archive-redirect",
+                        "ArchivedMD5": md5_bg,
+                        "ArchivedSize": payload_len,
+                        "Processing": false,
+                        "IsVideo": false,
+                        "Hidden": false,
+                        "Watermarked": false,
+                        "DateTimeUploaded": "2026-01-01T00:00:00Z",
+                        "LastUpdated": "2026-01-01T00:00:00Z"
+                    }
+                }
+            }))
+        } else {
+            FakeReply::status("302 Found", vec![("Location".into(), cdn_url.clone())], [])
+        }
+    })
+    .await;
+
+    let mut img = Image::from_uri(test_client(&api_origin), "/api/v2/image/ImgKey1")
+        .await
+        .unwrap();
+    img.archived_uri = Some(format!("{api_origin}/archive-redirect"));
+
+    let mut out = Vec::new();
+    let downloaded = img.download_archive_to_writer(&mut out).await.unwrap();
+    assert_eq!(out, payload);
+    assert_eq!(downloaded.bytes, payload_len);
+    assert_eq!(downloaded.md5, good_md5);
+    assert!(
+        api_captured
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.headers.contains_key("authorization"))
+    );
+    assert!(
+        !cdn_captured.lock().unwrap()[0]
+            .headers
+            .contains_key("authorization")
+    );
+
+    img.archived_md5 = Some("00000000000000000000000000000000".into());
+    let err = img
+        .download_archive_to_writer(&mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SmugMugError::ChecksumMismatch { .. }));
+
+    img.archived_md5 = Some(good_md5);
+    img.archived_size = Some(payload_len + 10);
+    let err = img
+        .download_archive_to_writer(&mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SmugMugError::SizeMismatch { .. }));
+
+    h_api.abort();
+    h_cdn.abort();
 }

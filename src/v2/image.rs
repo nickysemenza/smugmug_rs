@@ -17,6 +17,15 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
+/// Verified size and checksum of a streamed archive download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedArchive {
+    /// Total bytes written.
+    pub bytes: u64,
+    /// Lowercase hexadecimal MD5 digest of the downloaded bytes.
+    pub md5: String,
+}
+
 /// Holds information returned from the AlbumImage/Image API.
 ///
 /// See [SmugMug API Docs](https://api.smugmug.com/api/v2/doc/reference/image.html) for more
@@ -135,6 +144,12 @@ impl Image {
     /// Returns information for the image at the provided full url
     pub async fn from_url(client: Client, url: &str) -> Result<Self, SmugMugError> {
         obj_from_url!(client, url, ImageResponse, image)
+    }
+
+    /// Returns information for the image at the provided relative API URI (e.g. `/api/v2/image/<key>`)
+    pub async fn from_uri(client: Client, uri: &str) -> Result<Self, SmugMugError> {
+        let req_url = client.api_url(uri)?;
+        Self::from_url(client, req_url.as_str()).await
     }
 
     /// Returns information for the specified image id
@@ -276,6 +291,75 @@ impl Image {
     /// Returns None if there is no video for this image.
     pub async fn largest_video(&self) -> Result<Option<LargestVideo>, SmugMugError> {
         self.largest_video_with_client(self.client()?).await
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Image {
+    /// Streams the image's archive into `writer`, checking [`Self::archived_size`] and
+    /// [`Self::archived_md5`] when present on this image.
+    pub async fn download_archive_to_writer_with_client<W>(
+        &self,
+        client: Client,
+        writer: &mut W,
+    ) -> Result<DownloadedArchive, SmugMugError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let archived_uri = self.archived_uri.as_ref().ok_or_else(|| {
+            SmugMugError::ImageArchiveNotFound(self.file_name.clone(), self.image_key.clone())
+        })?;
+        let mut stream = client.get_binary_stream(archived_uri, None).await?;
+        let mut hasher = md5::Context::new();
+        let mut bytes: u64 = 0;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            hasher.consume(&chunk);
+            writer.write_all(&chunk).await?;
+            bytes += chunk.len() as u64;
+        }
+        writer.flush().await?;
+
+        if let Some(expected) = self.archived_size
+            && bytes != expected
+        {
+            return Err(SmugMugError::SizeMismatch {
+                expected,
+                actual: bytes,
+            });
+        }
+
+        let actual_md5 = format!("{:x}", hasher.finalize());
+        if let Some(expected) = self.archived_md5.as_deref()
+            && !actual_md5.eq_ignore_ascii_case(expected)
+        {
+            return Err(SmugMugError::ChecksumMismatch {
+                expected: expected.to_string(),
+                actual: actual_md5,
+            });
+        }
+
+        Ok(DownloadedArchive {
+            bytes,
+            md5: actual_md5,
+        })
+    }
+
+    /// Streams the image's archive into `writer` using the internal client, checking
+    /// [`Self::archived_size`] and [`Self::archived_md5`] when present.
+    pub async fn download_archive_to_writer<W>(
+        &self,
+        writer: &mut W,
+    ) -> Result<DownloadedArchive, SmugMugError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        self.download_archive_to_writer_with_client(self.client()?, writer)
+            .await
     }
 }
 
