@@ -5,8 +5,9 @@
  *  - MIT license <http://opensource.org/licenses/MIT>
  *  at your option.
  */
-use crate::v2::errors::SmugMugError;
+use crate::v2::errors::{SmugMugError, is_connect_error, sanitize_error_message};
 use crate::v2::oauth::oauth1_authorization_header;
+use crate::v2::upload::{UploadedImage, parse_upload_response};
 use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use num_enum::TryFromPrimitive;
@@ -14,6 +15,7 @@ use reqwest::Response as ReqwestResponse;
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Default SmugMug REST API origin.
@@ -62,7 +64,7 @@ impl ClientBuilder {
     /// Builds the configured [`Client`].
     pub fn build(self) -> Result<Client, SmugMugError> {
         let api_origin_url = url::Url::parse(&self.origins.api)?;
-        let _ = url::Url::parse(&self.origins.upload)?;
+        let upload_origin_url = url::Url::parse(&self.origins.upload)?;
         let https_client = build_http_client(self.user_agent.as_deref())?;
         Ok(Client {
             inner: Arc::new(ClientRef {
@@ -70,6 +72,7 @@ impl ClientBuilder {
                 https_client,
                 origins: self.origins,
                 api_origin_url,
+                upload_origin_url,
                 last_rate_window: RwLock::new(Arc::new(RateLimitWindow::default())),
             }),
         })
@@ -82,6 +85,13 @@ fn build_http_client(user_agent: Option<&str>) -> Result<reqwest::Client, SmugMu
         builder = builder.user_agent(ua);
     }
     Ok(builder.build()?)
+}
+
+pub(crate) fn retry_after_header(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
 }
 
 // Builds a full API url from an origin and uri (which may already carry a query, such as a
@@ -188,6 +198,15 @@ impl Client {
         self.inner.post::<T>(url, data, params).await
     }
 
+    pub(crate) async fn send_upload_request(
+        &self,
+        headers: HeaderMap,
+        body: reqwest::Body,
+        started: Option<Arc<AtomicBool>>,
+    ) -> Result<UploadedImage, SmugMugError> {
+        self.inner.send_upload_request(headers, body, started).await
+    }
+
     /// Retrieves the last update for the API rate limit information.  This will return none if
     /// a get/post/patch API call hasn't been made yet.
     ///
@@ -213,6 +232,7 @@ struct ClientRef {
     https_client: reqwest::Client,
     origins: ClientOrigins,
     api_origin_url: url::Url,
+    upload_origin_url: url::Url,
     last_rate_window: RwLock<Arc<RateLimitWindow>>,
 }
 
@@ -227,13 +247,30 @@ impl ClientRef {
     fn new(creds: Creds) -> Self {
         let origins = ClientOrigins::default();
         let api_origin_url = url::Url::parse(&origins.api).expect("default API origin is valid");
+        let upload_origin_url =
+            url::Url::parse(&origins.upload).expect("default upload origin is valid");
         Self {
             creds,
             https_client: build_http_client(None).unwrap_or_else(|_| reqwest::Client::new()),
             origins,
             api_origin_url,
+            upload_origin_url,
             last_rate_window: RwLock::new(Arc::new(RateLimitWindow::default())),
         }
+    }
+
+    fn ensure_write_origin(
+        &self,
+        url: &url::Url,
+        expected: &url::Url,
+        kind: &str,
+    ) -> Result<(), SmugMugError> {
+        if url.origin() != expected.origin() {
+            return Err(SmugMugError::InvalidInput(format!(
+                "{kind} URL origin does not match configured origin"
+            )));
+        }
+        Ok(())
     }
 
     // Performs a GET request to the SmugMug API
@@ -311,6 +348,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<T>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
+        self.ensure_write_origin(&req_url, &self.api_origin_url, "PATCH")?;
         let auth_header = self.creds.create_oauth1_header("PATCH", &req_url)?;
         let resp = self
             .https_client
@@ -333,6 +371,7 @@ impl ClientRef {
         params: Option<&ApiParams<'_>>,
     ) -> Result<Response<T>, SmugMugError> {
         let req_url = self.create_req(url, params)?;
+        self.ensure_write_origin(&req_url, &self.api_origin_url, "POST")?;
         let auth_header = self.creds.create_oauth1_header("POST", &req_url)?;
         let resp = self
             .https_client
@@ -345,6 +384,47 @@ impl ClientRef {
             .send()
             .await?;
         self.handle_json_response(resp).await
+    }
+
+    async fn send_upload_request(
+        &self,
+        headers: HeaderMap,
+        body: reqwest::Body,
+        started: Option<Arc<AtomicBool>>,
+    ) -> Result<UploadedImage, SmugMugError> {
+        let upload_url = self.upload_origin_url.join("/")?;
+        self.ensure_write_origin(&upload_url, &self.upload_origin_url, "upload")?;
+        let auth_header = self.creds.create_oauth1_header("POST", &upload_url)?;
+        let resp = match self
+            .https_client
+            .post(upload_url)
+            .headers(headers)
+            .header("Authorization", auth_header)
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let body_started = started
+                    .as_ref()
+                    .map(|flag| flag.load(Ordering::SeqCst))
+                    .unwrap_or(!is_connect_error(&err) && !err.is_builder());
+                return Err(if body_started {
+                    SmugMugError::Uncertain(err.to_string())
+                } else {
+                    SmugMugError::Request(err)
+                });
+            }
+        };
+
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let resp_body = resp
+            .bytes()
+            .await
+            .map_err(|err| SmugMugError::Uncertain(format!("reading upload response: {err}")))?;
+        parse_upload_response(status, &resp_headers, &resp_body)
     }
 
     // Parse the rate limit headers that are returned.
@@ -371,13 +451,17 @@ impl ClientRef {
         resp: &ReqwestResponse,
         rate_limit: Option<&RateLimitWindow>,
     ) -> Result<(), SmugMugError> {
-        let _ = resp.error_for_status_ref().map_err(|v| {
-            match rate_limit.and_then(|v| v.retry_after_seconds()) {
-                Some(retry_after) if resp.status().as_u16() == 429 => {
-                    SmugMugError::ApiResponseTooManyRequests(retry_after)
-                }
-                _ => SmugMugError::from(v),
-            }
+        let retry_after = rate_limit
+            .and_then(|v| v.retry_after_seconds())
+            .or_else(|| retry_after_header(resp.headers()));
+        let status = resp.status().as_u16();
+        let _ = resp.error_for_status_ref().map_err(|v| match status {
+            429 => match retry_after {
+                Some(secs) => SmugMugError::ApiResponseTooManyRequests(secs),
+                None => SmugMugError::from(v),
+            },
+            503 => SmugMugError::ServiceUnavailable { retry_after },
+            _ => SmugMugError::from(v),
         })?;
         Ok(())
     }
@@ -406,7 +490,10 @@ impl ClientRef {
         match serde_json::from_slice::<ResponseBody<T>>(payload_bytes.as_ref()) {
             Ok(body) => {
                 if !body.is_success() {
-                    return Err(SmugMugError::ApiResponse(body.code, body.message));
+                    return Err(SmugMugError::ApiResponse(
+                        body.code,
+                        sanitize_error_message(&body.message),
+                    ));
                 }
                 Ok(Response {
                     payload: body.response,
@@ -496,9 +583,7 @@ impl RateLimitWindow {
     fn from_reqwest_headers(timestamp: Timestamp, headers: &HeaderMap) -> Self {
         // Parse the headers fully per call since we are rate limited and taking time to parse
         // is potentially better than storing raw and performance of parsing on call.
-        let retry_after_seconds = headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().map_or(None, |v| v.parse().ok()));
+        let retry_after_seconds = retry_after_header(headers);
 
         let num_remaining_requests = headers
             .get("x-ratelimit-remaining")

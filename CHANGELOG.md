@@ -6,6 +6,16 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Added `v2::upload` (`UploadTarget`, `UploadMetadata`, `UploadRequest`, `UploadedImage`),
+  `Client::upload_bytes`, `Client::upload_stream` and `Client::upload_file` to upload new images
+  and replace existing images through `upload.smugmug.com` with `Content-MD5` and optional
+  metadata headers.
+- Added `RequestOutcome`, `SmugMugError::outcome` and `SmugMugError::retry_after_seconds`, plus
+  additive `SmugMugError` variants (`ServiceUnavailable`, `UploadDeclined`, `Uncertain`,
+  `InvalidInput`), to distinguish never-sent, declined and uncertain failures.
+- Authenticated write requests (`POST`, `PATCH` and uploads) now check that the target matches
+  the configured origin before signing, and server error messages are collapsed to a single line
+  of at most 200 characters.
 - Added `API_ORIGIN`, `UPLOAD_ORIGIN`, `ClientOrigins`, `ClientBuilder`, `Client::builder` and
   `Client::origins` to configure custom API/upload origins and a custom `User-Agent` used across
   all client requests and paged listings.

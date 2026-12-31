@@ -9,9 +9,13 @@
 //! Local fake-server tests for client configuration and API flows without live SmugMug calls.
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
+use base64::prelude::*;
 use futures::{StreamExt, pin_mut};
 use serde_json::json;
-use smugmug::v2::{Client, ClientOrigins, Creds, NodeTypeFilters, SortDirection, SortMethod, User};
+use smugmug::v2::{
+    Client, ClientOrigins, CreateAlbumProps, Creds, Node, NodeTypeFilters, RequestOutcome,
+    SmugMugError, SortDirection, SortMethod, UploadMetadata, UploadRequest, User,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,22 +23,39 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Clone, Debug)]
 struct CapturedRequest {
+    method: String,
     target: String,
     headers: HashMap<String, String>,
+    body: Vec<u8>,
 }
 
-struct FakeReply {
-    status: &'static str,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+enum FakeReply {
+    Http {
+        status: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    DropAfterBody,
 }
 
 impl FakeReply {
     fn json(body: serde_json::Value) -> Self {
-        Self {
+        Self::Http {
             status: "200 OK",
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+
+    fn status(
+        status: &'static str,
+        headers: Vec<(String, String)>,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self::Http {
+            status,
+            headers,
+            body: body.into(),
         }
     }
 }
@@ -52,18 +73,32 @@ async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
     };
     let head = std::str::from_utf8(&raw[..header_end - 4]).unwrap();
     let mut lines = head.split("\r\n");
-    let target = lines
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .to_string();
-    let headers = lines
+    let mut req_line = lines.next().unwrap().split_whitespace();
+    let method = req_line.next().unwrap().to_string();
+    let target = req_line.next().unwrap().to_string();
+    let headers: HashMap<String, String> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
-    CapturedRequest { target, headers }
+    let len = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    body.truncate(len);
+    CapturedRequest {
+        method,
+        target,
+        headers,
+        body,
+    }
 }
 
 async fn spawn_fake_server<F>(
@@ -88,19 +123,26 @@ where
             tokio::spawn(async move {
                 let req = read_request(&mut stream).await;
                 captured.lock().unwrap().push(req.clone());
-                let reply = handler(&req);
-                let mut resp = format!(
-                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    reply.status,
-                    reply.body.len()
-                );
-                for (k, v) in reply.headers {
-                    resp.push_str(&format!("{k}: {v}\r\n"));
+                match handler(&req) {
+                    FakeReply::Http {
+                        status,
+                        headers,
+                        body,
+                    } => {
+                        let mut resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            body.len()
+                        );
+                        for (k, v) in headers {
+                            resp.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        resp.push_str("\r\n");
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                        let _ = stream.shutdown().await;
+                    }
+                    FakeReply::DropAfterBody => drop(stream),
                 }
-                resp.push_str("\r\n");
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.write_all(&reply.body).await;
-                let _ = stream.shutdown().await;
             });
         }
     });
@@ -216,4 +258,167 @@ async fn custom_origin_and_user_agent_apply_across_requests_and_paging() {
     assert!(reqs[3].target.contains("Type=Folder"));
     assert!(reqs[3].target.contains("_verbosity=1"));
     handle.abort();
+}
+
+#[tokio::test]
+async fn upload_file_streams_with_md5_and_replace_omits_metadata() {
+    let (origin, captured, handle) = spawn_fake_server(|_| {
+        FakeReply::json(json!({
+            "stat": "ok",
+            "Image": {
+                "ImageUri": "/api/v2/image/WxRHNQD-0",
+                "AlbumImageUri": "/api/v2/album/Alb1/image/WxRHNQD-0",
+                "URL": "https://member.smugmug.com/Photos/i-WxRHNQD"
+            }
+        }))
+    })
+    .await;
+
+    let file_path = std::env::temp_dir().join(format!("smugmug-upload-{}.jpg", std::process::id()));
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file_path, &payload).unwrap();
+    let expected_md5 = BASE64_STANDARD.encode(md5::compute(&payload).0);
+
+    let client = test_client(&origin);
+    let upload_req =
+        UploadRequest::to_album("/api/v2/album/Alb1", "sample.jpg").with_metadata(UploadMetadata {
+            title: Some("Title".into()),
+            ..Default::default()
+        });
+    let uploaded = client.upload_file(&upload_req, &file_path).await.unwrap();
+    assert_eq!(uploaded.image_uri, "/api/v2/image/WxRHNQD-0");
+
+    let replace_req = UploadRequest::replace_image("/api/v2/image/WxRHNQD", "sample.jpg");
+    client.upload_file(&replace_req, &file_path).await.unwrap();
+    let _ = std::fs::remove_file(&file_path);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].body, payload);
+    assert_eq!(reqs[0].headers["content-md5"], expected_md5);
+    assert_eq!(reqs[0].headers["x-smug-albumuri"], "/api/v2/album/Alb1");
+    assert_eq!(reqs[0].headers["x-smug-title"], "Title");
+    assert!(reqs[0].headers["authorization"].starts_with("OAuth "));
+
+    assert_eq!(reqs[1].headers["x-smug-imageuri"], "/api/v2/image/WxRHNQD");
+    assert!(!reqs[1].headers.contains_key("x-smug-albumuri"));
+    assert!(!reqs[1].headers.contains_key("x-smug-title"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn upload_outcomes_distinguish_declined_uncertain_and_never_sent() {
+    let (origin_fail, _, h1) = spawn_fake_server(|_| {
+        FakeReply::json(json!({"stat": "fail", "code": 64, "message": "unknown file type"}))
+    })
+    .await;
+    let err = test_client(&origin_fail)
+        .upload_bytes(
+            &UploadRequest::to_album("/api/v2/album/A", "bad.bin"),
+            bytes::Bytes::from_static(b"nope"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.outcome(), RequestOutcome::Declined);
+    assert!(matches!(
+        err,
+        SmugMugError::UploadDeclined { code: Some(64), .. }
+    ));
+    h1.abort();
+
+    let (origin_drop, captured_drop, h2) = spawn_fake_server(|_| FakeReply::DropAfterBody).await;
+    let file_path = std::env::temp_dir().join(format!("smugmug-drop-{}.jpg", std::process::id()));
+    std::fs::write(&file_path, b"jpeg-bytes").unwrap();
+    let err = test_client(&origin_drop)
+        .upload_file(
+            &UploadRequest::to_album("/api/v2/album/A", "p.jpg"),
+            &file_path,
+        )
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&file_path);
+    assert_eq!(err.outcome(), RequestOutcome::Uncertain);
+    assert!(matches!(err, SmugMugError::Uncertain(_)));
+    assert_eq!(captured_drop.lock().unwrap().len(), 1);
+    h2.abort();
+
+    let (origin_503, _, h3) = spawn_fake_server(|_| {
+        FakeReply::status(
+            "503 Service Unavailable",
+            vec![("Retry-After".into(), "7".into())],
+            b"busy",
+        )
+    })
+    .await;
+    let err = test_client(&origin_503)
+        .upload_bytes(
+            &UploadRequest::to_album("/api/v2/album/A", "a.jpg"),
+            bytes::Bytes::from_static(b"abc"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.outcome(), RequestOutcome::NeverSent);
+    assert_eq!(err.retry_after_seconds(), Some(7));
+    h3.abort();
+}
+
+#[tokio::test]
+async fn writes_refuse_off_origin_urls_and_sanitize_api_errors() {
+    let (other_origin, other_captured, h_other) =
+        spawn_fake_server(|_| FakeReply::json(json!({"Code": 200, "Message": "Ok"}))).await;
+    let other_child = format!("{other_origin}/steal-post");
+    let other_child_bg = other_child.clone();
+    let (api_origin, _, h_api) = spawn_fake_server(move |req| {
+        if req.target.starts_with("/api/v2/node/root") {
+            FakeReply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": { "Node": node_json("root", "Root", Some(&other_child_bg)) }
+            }))
+        } else {
+            FakeReply::json(json!({"Code": 400, "Message": format!("a\nb {}", "x".repeat(300))}))
+        }
+    })
+    .await;
+
+    let client = test_client(&api_origin);
+    for res in [
+        client
+            .post::<serde_json::Value>(&other_child, b"{}".to_vec(), None)
+            .await,
+        client
+            .patch::<serde_json::Value>(&other_child, b"{}".to_vec(), None)
+            .await,
+    ] {
+        let err = res.err().unwrap();
+        assert_eq!(err.outcome(), RequestOutcome::Declined);
+        assert!(matches!(err, SmugMugError::InvalidInput(_)));
+    }
+
+    let root = Node::from_id(client.clone(), "root").await.unwrap();
+    let err = root
+        .create_album(CreateAlbumProps {
+            name: "Trips".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SmugMugError::InvalidInput(_)));
+    assert!(other_captured.lock().unwrap().is_empty());
+
+    let err = client
+        .get::<serde_json::Value>(&format!("{api_origin}/api/v2/fail"), None)
+        .await
+        .err()
+        .unwrap();
+    match err {
+        SmugMugError::ApiResponse(400, msg) => {
+            assert!(!msg.contains('\n') && msg.chars().count() <= 200);
+        }
+        other => panic!("expected ApiResponse(400, _), got {other:?}"),
+    }
+
+    h_api.abort();
+    h_other.abort();
 }
