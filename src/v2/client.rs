@@ -87,6 +87,21 @@ fn build_http_client(user_agent: Option<&str>) -> Result<reqwest::Client, SmugMu
     Ok(builder.build()?)
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn resolve_redirect_url(current: &url::Url, location: &str) -> Result<url::Url, SmugMugError> {
+    let next = current.join(location)?;
+    match next.scheme() {
+        "https" => Ok(next),
+        "http" if current.scheme() == "https" => Err(SmugMugError::Uncertain(
+            "refused redirect downgrading https to http".to_string(),
+        )),
+        "http" => Ok(next),
+        scheme => Err(SmugMugError::Uncertain(format!(
+            "refused redirect to unsupported scheme: {scheme}"
+        ))),
+    }
+}
+
 pub(crate) fn is_smugmug_host(url: &url::Url) -> bool {
     if url.scheme() != "https" {
         return false;
@@ -341,7 +356,7 @@ impl ClientRef {
                         return Err(SmugMugError::Uncertain("too many redirects".to_string()));
                     }
                     redirects += 1;
-                    current_url = current_url.join(location)?;
+                    current_url = resolve_redirect_url(&current_url, location)?;
                     continue;
                 }
                 return Ok(resp);
@@ -1030,6 +1045,65 @@ mod tests {
 
         cdn_srv.await.unwrap();
         api_srv.await.unwrap();
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[tokio::test]
+    async fn redirects_refuse_downgrades_and_non_http_schemes_without_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let https_url = url::Url::parse("https://api.smugmug.com/a?tok=1").unwrap();
+        let http_url = url::Url::parse("http://127.0.0.1:8080/a").unwrap();
+
+        // Allowed transitions: https->https, http->https, http->http.
+        assert!(resolve_redirect_url(&https_url, "https://photos.smugmug.com/b").is_ok());
+        assert!(resolve_redirect_url(&http_url, "https://photos.smugmug.com/b").is_ok());
+        assert!(resolve_redirect_url(&http_url, "http://127.0.0.1:9090/b").is_ok());
+
+        // Refused: https->http downgrade and non-http(s) schemes, with no query leaked.
+        let downgrade =
+            resolve_redirect_url(&https_url, "http://cdn.example.com/b?secret=LEAK_DOWNGRADE")
+                .unwrap_err();
+        assert!(
+            matches!(downgrade, SmugMugError::Uncertain(ref msg) if msg.contains("https") && !msg.contains("LEAK_DOWNGRADE")),
+            "unexpected downgrade error: {downgrade:?}"
+        );
+
+        let file_err =
+            resolve_redirect_url(&https_url, "file:///etc/passwd?secret=LEAK_FILE").unwrap_err();
+        assert!(
+            matches!(file_err, SmugMugError::Uncertain(ref msg) if msg.contains("file") && !msg.contains("LEAK_FILE")),
+            "unexpected file-scheme error: {file_err:?}"
+        );
+
+        // End-to-end through send_get: 302 to ftp:// must be refused before reqwest runs and omit query.
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv_listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = srv_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 302 Found\r\nLocation: ftp://example.com/f?secret=LEAK_FTP\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+
+        let origin = format!("http://{addr}");
+        let client = Client::with_test_origins(
+            Creds::from_tokens("ckey", Some("csec"), Some("atok"), Some("asec")),
+            &origin,
+            &origin,
+        );
+        let err = client
+            .get_binary_data(&format!("{origin}/redir"), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, SmugMugError::Uncertain(ref msg) if msg.contains("ftp") && !msg.contains("LEAK_FTP")),
+            "unexpected ftp redirect error: {err:?}"
+        );
+        srv.await.unwrap();
     }
 
     #[test]
