@@ -6,6 +6,10 @@ workflow publishes it as the GitHub release notes for the version's tag.
 
 ## [Unreleased]
 
+- Added `oauth1_request_token_with_url`, `oauth1_authorize_url_with_base` and
+  `oauth1_access_token_with_url`; OAuth1 token requests now send `oauth_callback` and
+  `oauth_verifier` in the `Authorization` header, disable redirects, enforce a timeout on
+  native targets and omit raw response bodies from errors.
 - Added `Client::get_binary_stream`, `DownloadedArchive`, `Image::from_uri`,
   `Image::download_archive_to_writer` and `Image::download_archive_to_writer_with_client` for
   streamed archive downloads that check `ArchivedSize` and `ArchivedMD5` (with new

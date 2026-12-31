@@ -15,6 +15,7 @@ use serde_json::json;
 use smugmug::v2::{
     Client, ClientOrigins, CreateAlbumProps, Creds, Image, Node, NodeTypeFilters, RequestOutcome,
     SmugMugError, SortDirection, SortMethod, UploadMetadata, UploadRequest, User,
+    oauth1_access_token_with_url, oauth1_authorize_url_with_base, oauth1_request_token_with_url,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -506,4 +507,93 @@ async fn archive_download_verifies_size_and_md5_and_strips_oauth_on_external_red
 
     h_api.abort();
     h_cdn.abort();
+}
+
+#[tokio::test]
+async fn oauth_requests_send_header_params_skip_redirects_and_redact_bodies() {
+    let (other_origin, other_captured, h_other) = spawn_fake_server(|_| {
+        FakeReply::status("200 OK", vec![], b"oauth_token=stolen&oauth_token_secret=s")
+    })
+    .await;
+    let redirect_target = format!("{other_origin}/redirected");
+    let (oauth_origin, oauth_captured, h_oauth) =
+        spawn_fake_server(move |req| match req.target.as_str() {
+            "/req" => FakeReply::status(
+                "200 OK",
+                vec![],
+                b"oauth_token=rtok&oauth_token_secret=rsec&oauth_callback_confirmed=true",
+            ),
+            "/acc" => FakeReply::status(
+                "200 OK",
+                vec![],
+                b"oauth_token=atok&oauth_token_secret=asec",
+            ),
+            "/redirect" => FakeReply::status(
+                "302 Found",
+                vec![("Location".into(), redirect_target.clone())],
+                b"SHOULD_NOT_LEAK",
+            ),
+            "/bad-auth" => FakeReply::status("401 Unauthorized", vec![], b"SUPER_SECRET_BODY"),
+            _ => FakeReply::status("200 OK", vec![], b"oauth_token=PARTIAL_SECRET_LEAK"),
+        })
+        .await;
+
+    let req_tok = oauth1_request_token_with_url(
+        &format!("{oauth_origin}/req"),
+        "ckey",
+        "csec",
+        "http://127.0.0.1:9999/",
+        Some("smugmug-test/1.0"),
+    )
+    .await
+    .unwrap();
+    let auth_url =
+        oauth1_authorize_url_with_base(&format!("{oauth_origin}/auth"), &req_tok, "Full", "Modify")
+            .unwrap();
+    assert!(auth_url.as_str().contains("oauth_token=rtok"));
+    let acc_tok = oauth1_access_token_with_url(
+        &format!("{oauth_origin}/acc"),
+        "ckey",
+        "csec",
+        &req_tok,
+        "123456",
+        Some("smugmug-test/1.0"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (acc_tok.token.as_str(), acc_tok.secret.as_str()),
+        ("atok", "asec")
+    );
+
+    {
+        let reqs = oauth_captured.lock().unwrap();
+        assert!(
+            reqs[0].headers["authorization"]
+                .contains("oauth_callback=\"http%3A%2F%2F127.0.0.1%3A9999%2F\"")
+        );
+        assert!(reqs[1].headers["authorization"].contains("oauth_verifier=\"123456\""));
+        assert_eq!(reqs[0].headers["user-agent"], "smugmug-test/1.0");
+    }
+
+    for (path, secret) in [
+        ("/redirect", "SHOULD_NOT_LEAK"),
+        ("/bad-auth", "SUPER_SECRET_BODY"),
+        ("/partial", "PARTIAL_SECRET_LEAK"),
+    ] {
+        let err = oauth1_request_token_with_url(
+            &format!("{oauth_origin}{path}"),
+            "ckey",
+            "csec",
+            "oob",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.to_string().contains(secret), "leaked body: {err}");
+    }
+    assert!(other_captured.lock().unwrap().is_empty());
+
+    h_oauth.abort();
+    h_other.abort();
 }
