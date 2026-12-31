@@ -10,9 +10,13 @@ workflow publishes it as the GitHub release notes for the version's tag.
   `Client::upload_bytes`, `Client::upload_stream` and `Client::upload_file` to upload new images
   and replace existing images through `upload.smugmug.com` with `Content-MD5` and optional
   metadata headers.
-- **Breaking:** added `ServiceUnavailable`, `UploadDeclined`, `Uncertain` and `InvalidInput`
-  variants to `SmugMugError`, plus `SmugMugError::retry_after_seconds`. Callers that match
-  exhaustively on `SmugMugError` will need to handle the new variants.
+- Added `Client::get_binary_stream`, `DownloadedArchive`, `Image::download_archive_to_writer`
+  and `Image::download_archive_to_writer_with_client` for streamed archive downloads that verify
+  `ArchivedSize` and `ArchivedMD5` and require a 2xx HTTP response.
+- **Breaking:** added `ServiceUnavailable`, `UploadDeclined`, `Uncertain`, `ChecksumMismatch`,
+  `SizeMismatch` and `InvalidInput` variants to `SmugMugError`, plus
+  `SmugMugError::retry_after_seconds`. Callers that match exhaustively on `SmugMugError` will
+  need to handle the new variants.
 - `Client::post` and `Client::patch` now reject URLs whose origin differs from
   `https://api.smugmug.com` before signing the request.
 

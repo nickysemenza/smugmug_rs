@@ -68,6 +68,12 @@ pub enum SmugMugError {
     #[error("Request was sent but SmugMug did not confirm the result: {0}")]
     Uncertain(String),
 
+    #[error("Archive checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+
+    #[error("Archive size mismatch: expected {expected} bytes, got {actual} bytes")]
+    SizeMismatch { expected: u64, actual: u64 },
+
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 }
