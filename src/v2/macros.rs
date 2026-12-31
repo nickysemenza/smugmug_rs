@@ -36,7 +36,7 @@ macro_rules! obj_update_from_url {
 
 macro_rules! obj_update_from_uri {
     ( $c:expr, $uri: expr, $d: expr,$rt: ty, $r: ident) => {{
-        let req_url = url::Url::parse(API_ORIGIN)?.join($uri)?;
+        let req_url = $c.api_url($uri)?;
         obj_update_from_url!($c, req_url.as_str(), $d, $rt, $r)
     }};
 }
@@ -47,9 +47,7 @@ macro_rules! objs_from_id_slice {
             return Ok(Vec::new());
         }
         let params = vec![("_verbosity", "1")];
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join($uri)?
-            .join($ids.join(",").as_str())?;
+        let req_url = $c.api_url($uri)?.join($ids.join(",").as_str())?;
         // println!("multi-get url: {}", req_url.as_str());
         $c.get::<$rt>(req_url.as_str(), Some(&params))
             .await?
@@ -81,7 +79,7 @@ macro_rules! stream_children_from_url {
             if let Some(url) = $url {
                 let mut params: Vec<(&str, &str)> = ($params).to_vec();
                 params.push(("_verbosity", "1"));
-                let mut req_url = crate::v2::client::api_url_with_params(&url, &params)?;
+                let mut req_url = $c.api_url_with_params(&url, &params)?;
                 loop {
                     let resp = $c.get::<$rt>(req_url.as_str(), None)
                         .await?
@@ -92,7 +90,7 @@ macro_rules! stream_children_from_url {
                     }
 
                     if let Some(next_page) = resp.pages.and_then(|p| p.next_page) {
-                        req_url = crate::v2::client::api_url_with_params(&next_page, &params)?;
+                        req_url = $c.api_url_with_params(&next_page, &params)?;
                     } else {
                         break;
                     }

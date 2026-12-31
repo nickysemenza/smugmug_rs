@@ -11,6 +11,17 @@ use num_enum::TryFromPrimitiveError;
 use std::io;
 use thiserror::Error;
 
+/// Whether a failed request may have taken effect on SmugMug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// The request never took effect on SmugMug (e.g. connect failure, 429, 503).
+    NeverSent,
+    /// SmugMug answered and declined the request (e.g. 4xx or upload `stat: "fail"`).
+    Declined,
+    /// The request was sent (or may have been) and no usable confirmation came back.
+    Uncertain,
+}
+
 /// Error conditions that can be returned
 #[derive(Error, Debug)]
 pub enum SmugMugError {
@@ -79,6 +90,50 @@ pub enum SmugMugError {
 }
 
 impl SmugMugError {
+    /// Classifies whether this failure happened before the request took effect, was declined by
+    /// SmugMug, or left the server-side outcome unknown.
+    pub fn outcome(&self) -> RequestOutcome {
+        match self {
+            Self::ApiResponseTooManyRequests(_)
+            | Self::ServiceUnavailable { .. }
+            | Self::UrlParsing(_)
+            | Self::ClientNotFound()
+            | Self::JsonSerialization(_)
+            | Self::Io(_) => RequestOutcome::NeverSent,
+            Self::Auth(_)
+            | Self::NotAnAlbum()
+            | Self::NotAFolder()
+            | Self::ImageArchiveNotFound(_, _)
+            | Self::UploadDeclined { .. }
+            | Self::InvalidInput(_) => RequestOutcome::Declined,
+            Self::ApiResponse(code, _) => match *code {
+                429 | 503 => RequestOutcome::NeverSent,
+                400..=499 => RequestOutcome::Declined,
+                _ => RequestOutcome::Uncertain,
+            },
+            Self::Request(err) => {
+                if let Some(status) = err.status() {
+                    match status.as_u16() {
+                        429 | 503 => RequestOutcome::NeverSent,
+                        400..=499 => RequestOutcome::Declined,
+                        _ => RequestOutcome::Uncertain,
+                    }
+                } else if err.is_builder() || is_connect_error(err) {
+                    RequestOutcome::NeverSent
+                } else {
+                    RequestOutcome::Uncertain
+                }
+            }
+            Self::Uncertain(_)
+            | Self::ApiResponseMalformed(_)
+            | Self::ResponseMissing()
+            | Self::Deserialization(_)
+            | Self::ApiResponseCode(_)
+            | Self::ChecksumMismatch { .. }
+            | Self::SizeMismatch { .. } => RequestOutcome::Uncertain,
+        }
+    }
+
     /// Returns the `Retry-After` delay in seconds if SmugMug provided one.
     pub fn retry_after_seconds(&self) -> Option<u64> {
         match self {
@@ -86,6 +141,18 @@ impl SmugMugError {
             Self::ServiceUnavailable { retry_after } => *retry_after,
             _ => None,
         }
+    }
+}
+
+fn is_connect_error(err: &reqwest::Error) -> bool {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        err.is_connect()
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let _ = err;
+        false
     }
 }
 

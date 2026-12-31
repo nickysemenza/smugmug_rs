@@ -10,7 +10,7 @@ use crate::v2::macros::{
     obj_from_url, obj_update_from_uri, obj_update_from_url, objs_from_id_slice,
 };
 use crate::v2::parsers::{from_lenient_datetime, from_lenient_u64};
-use crate::v2::{API_ORIGIN, Client, ImageMetadata, LargestVideo};
+use crate::v2::{Client, ImageMetadata, LargestVideo};
 use bytes::Bytes;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -146,11 +146,15 @@ impl Image {
         obj_from_url!(client, url, ImageResponse, image)
     }
 
+    /// Returns information for the image at the provided relative API URI (e.g. `/api/v2/image/<key>`)
+    pub async fn from_uri(client: Client, uri: &str) -> Result<Self, SmugMugError> {
+        let req_url = client.api_url(uri)?;
+        Self::from_url(client, req_url.as_str()).await
+    }
+
     /// Returns information for the specified image id
     pub async fn from_id(client: Client, id: &str) -> Result<Self, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         Self::from_url(client, req_url.as_str()).await
     }
 
@@ -177,9 +181,7 @@ impl Image {
         data: Vec<u8>,
         id: &str,
     ) -> Result<Image, SmugMugError> {
-        let req_url = url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(id)?;
+        let req_url = client.api_url(Self::BASE_URI)?.join(id)?;
         obj_update_from_url!(client, req_url.as_str(), data, ImageResponse, image)
     }
 
@@ -222,10 +224,12 @@ impl Image {
     }
 
     // Url for one of the image's `!` endpoints
-    fn endpoint_url(&self, endpoint: &str) -> Result<url::Url, SmugMugError> {
-        Ok(url::Url::parse(API_ORIGIN)?
-            .join(Self::BASE_URI)?
-            .join(&format!("{}!{}", self.key_with_serial(), endpoint))?)
+    fn endpoint_url(&self, client: &Client, endpoint: &str) -> Result<url::Url, SmugMugError> {
+        Ok(client.api_url(Self::BASE_URI)?.join(&format!(
+            "{}!{}",
+            self.key_with_serial(),
+            endpoint
+        ))?)
     }
 
     // The internal client
@@ -240,7 +244,7 @@ impl Image {
         &self,
         client: Client,
     ) -> Result<ImageMetadata, SmugMugError> {
-        let req_url = self.endpoint_url("metadata")?;
+        let req_url = self.endpoint_url(&client, "metadata")?;
         client
             .get::<ImageMetadataResponse>(req_url.as_str(), None)
             .await?
@@ -263,7 +267,7 @@ impl Image {
         &self,
         client: Client,
     ) -> Result<Option<LargestVideo>, SmugMugError> {
-        let req_url = self.endpoint_url("largestvideo")?;
+        let req_url = self.endpoint_url(&client, "largestvideo")?;
         match client
             .get::<LargestVideoResponse>(req_url.as_str(), None)
             .await
@@ -484,7 +488,10 @@ mod tests {
         let mut image: Image = serde_json::from_value(old_image_json()).unwrap();
         assert_eq!(image.key_with_serial(), "Mzf2k5x-0");
         assert_eq!(
-            image.endpoint_url("largestvideo").unwrap().as_str(),
+            image
+                .endpoint_url(&Client::default(), "largestvideo")
+                .unwrap()
+                .as_str(),
             "https://api.smugmug.com/api/v2/image/Mzf2k5x-0!largestvideo"
         );
 

@@ -17,6 +17,7 @@
 //!
 //! See [SmugMug OAuth Docs](https://api.smugmug.com/api/v2/doc/tutorial/authorization.html)
 
+use crate::v2::client::retry_after_header;
 use crate::v2::errors::SmugMugError;
 use base64::prelude::*;
 use hmac::{Hmac, KeyInit, Mac};
@@ -210,6 +211,29 @@ pub async fn oauth1_request_token(
         consumer_key,
         consumer_secret,
         None,
+        None,
+        true,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+/// Like [`oauth1_request_token`], with a custom endpoint URL and optional `User-Agent`.
+pub async fn oauth1_request_token_with_url(
+    request_token_url: &str,
+    consumer_key: &str,
+    consumer_secret: &str,
+    callback: &str,
+    user_agent: Option<&str>,
+) -> Result<OAuth1Token, SmugMugError> {
+    request_oauth1_token(
+        reqwest::Method::GET,
+        request_token_url,
+        &[("oauth_callback", callback)],
+        consumer_key,
+        consumer_secret,
+        None,
+        user_agent,
         true,
         OAUTH_REQUEST_TIMEOUT,
     )
@@ -224,8 +248,18 @@ pub fn oauth1_authorize_url(
     access: &str,
     permissions: &str,
 ) -> Result<url::Url, SmugMugError> {
+    oauth1_authorize_url_with_base(OAUTH1_AUTHORIZE_URL, request_token, access, permissions)
+}
+
+/// Like [`oauth1_authorize_url`], with a custom authorize endpoint URL.
+pub fn oauth1_authorize_url_with_base(
+    authorize_url: &str,
+    request_token: &OAuth1Token,
+    access: &str,
+    permissions: &str,
+) -> Result<url::Url, SmugMugError> {
     Ok(url::Url::parse_with_params(
-        OAUTH1_AUTHORIZE_URL,
+        authorize_url,
         &[
             ("oauth_token", request_token.token.as_str()),
             ("access", access),
@@ -245,13 +279,34 @@ pub async fn oauth1_access_token(
     request_token: &OAuth1Token,
     verifier: &str,
 ) -> Result<OAuth1Token, SmugMugError> {
+    oauth1_access_token_with_url(
+        OAUTH1_ACCESS_TOKEN_URL,
+        consumer_key,
+        consumer_secret,
+        request_token,
+        verifier,
+        None,
+    )
+    .await
+}
+
+/// Like [`oauth1_access_token`], with a custom endpoint URL and optional `User-Agent`.
+pub async fn oauth1_access_token_with_url(
+    access_token_url: &str,
+    consumer_key: &str,
+    consumer_secret: &str,
+    request_token: &OAuth1Token,
+    verifier: &str,
+    user_agent: Option<&str>,
+) -> Result<OAuth1Token, SmugMugError> {
     request_oauth1_token(
         reqwest::Method::GET,
-        OAUTH1_ACCESS_TOKEN_URL,
+        access_token_url,
         &[("oauth_verifier", verifier)],
         consumer_key,
         consumer_secret,
         Some((&request_token.token, &request_token.secret)),
+        user_agent,
         false,
         OAUTH_REQUEST_TIMEOUT,
     )
@@ -268,6 +323,7 @@ async fn request_oauth1_token(
     consumer_key: &str,
     consumer_secret: &str,
     token: Option<(&str, &str)>,
+    user_agent: Option<&str>,
     require_callback_confirmed: bool,
     #[allow(unused_variables)] timeout: Duration,
 ) -> Result<OAuth1Token, SmugMugError> {
@@ -285,6 +341,10 @@ async fn request_oauth1_token(
     let client_builder = client_builder
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
+    let client_builder = match user_agent {
+        Some(ua) => client_builder.user_agent(ua),
+        None => client_builder,
+    };
     let resp = client_builder
         .build()?
         .request(method, req_url)
@@ -295,13 +355,14 @@ async fn request_oauth1_token(
     let code = resp.status().as_u16();
     match code {
         429 => {
-            let retry_after = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            return Err(SmugMugError::ApiResponseTooManyRequests(retry_after));
+            return Err(SmugMugError::ApiResponseTooManyRequests(
+                retry_after_header(resp.headers()).unwrap_or(0),
+            ));
+        }
+        503 => {
+            return Err(SmugMugError::ServiceUnavailable {
+                retry_after: retry_after_header(resp.headers()),
+            });
         }
         300..=399 => {
             return Err(SmugMugError::Auth(format!(
@@ -321,10 +382,9 @@ async fn request_oauth1_token(
         }
         200..=299 => {}
         _ => {
-            return Err(SmugMugError::ApiResponse(
-                u32::from(code),
-                format!("HTTP {code}: OAuth server error"),
-            ));
+            return Err(SmugMugError::Uncertain(format!(
+                "HTTP {code}: OAuth server error"
+            )));
         }
     }
 
@@ -557,6 +617,7 @@ mod tests {
                 CONSUMER_KEY,
                 CONSUMER_SECRET,
                 None,
+                None,
                 true,
                 OAUTH_REQUEST_TIMEOUT,
             )
@@ -572,6 +633,7 @@ mod tests {
             &[("oauth_callback", "oob")],
             CONSUMER_KEY,
             CONSUMER_SECRET,
+            None,
             None,
             true,
             Duration::from_millis(80),
